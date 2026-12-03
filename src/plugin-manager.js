@@ -19,6 +19,11 @@ class PluginManager {
     }
   }
 
+  hasHook(modelName, hookName) {
+    const plugins = this.plugins.get(modelName) || [];
+    return plugins.some((plugin) => typeof plugin[hookName] === "function");
+  }
+
   async executeHooks(modelName, hookName, ...args) {
     const plugins = this.plugins.get(modelName) || [];
     for (const plugin of plugins) {

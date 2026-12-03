@@ -21,6 +21,7 @@ Release notes are in [CHANGELOG.md](https://github.com/aag1024/dynamo-bao/blob/m
 - Model 1:1, 1:N, N:M relationships between objects
 - Efficiently load data: load related objects in parallel, cache data using loading contexts
 - Minimize race conditions: save diffs, version checks on save, atomic counters
+- Atomic multi-model transactions with `transact([...ops])`, op builders (`createOp`, `updateOp`, `deleteOp`, `conditionCheckOp`), and conflict retries
 - Enforce unique constraints and use them for lookups
 - Built-in multi-tenancy support with complete data isolation and concurrency safety
 - Return total read/write consumed capacity (even when multiple operations were performed)
@@ -218,6 +219,36 @@ if ("ok" in r) console.log(r.ok.name);
 ```
 
 See [tutorial 11](tutorials/11-remote-procedures.md) for the contract (context, actor, outcomes, replay classes) and [`examples/cloudflare-remote-executor/`](examples/cloudflare-remote-executor/) for a complete Worker. TypeScript declarations ship with the entry point.
+
+### Multi-Model Transactions (`transact`)
+
+Commit changes across multiple models atomically in a single DynamoDB `TransactWriteItems` call using op builders (`createOp`, `updateOp`, `deleteOp`, `conditionCheckOp`):
+
+```javascript
+const { transact } = require("dynamo-bao");
+const { TransactionCanceledError } = require("dynamo-bao").exceptions;
+
+try {
+  await transact([
+    Document.updateOp(
+      docId,
+      { directShareCount: "+1" },
+      { condition: { directShareCount: { $lt: 1000 } } },
+    ),
+    DocumentPermission.createOp({ docId, userId, role: "editor" }),
+  ]);
+} catch (err) {
+  if (err instanceof TransactionCanceledError) {
+    console.log("Cancelled at op", err.opIndex, err.code, err.item);
+  }
+}
+```
+
+- All-or-nothing commit with unique-constraint items, GSI keys, iteration keys, generated fields, and tenant prefixes built identically to single-item writes.
+- Maps `TransactionCanceledException` reasons back to logical op indexes (including `ReturnValuesOnConditionCheckFailure` items) and retries `TransactionConflict` with jittered backoff.
+- Runs `afterSave`/`afterDelete` hooks once per op in order only after commit, invalidates the request batch context cache, and refuses mixed tenants, duplicate keys, or more than 100 items.
+
+See [tutorial 12](tutorials/12-transactions.md) for full details, options, error shapes, and limits.
 
 ### Batch Context Configuration
 

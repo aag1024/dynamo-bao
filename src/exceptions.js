@@ -102,6 +102,26 @@ class DetachedInstanceError extends BaoError {
   }
 }
 
+/**
+ * Thrown when a DynamoDB TransactWriteItems call is cancelled (e.g.
+ * ConditionalCheckFailed, TransactionConflict). Maps DynamoDB's flat
+ * CancellationReasons back to the caller's logical op indexes.
+ */
+class TransactionCanceledError extends BaoError {
+  constructor(message, { failures = [], cancellationReasons = [], cause = null } = {}) {
+    const primary = failures[0] || null;
+    super(message, primary ? primary.code : null);
+    this.failures = failures;
+    this.cancellationReasons = cancellationReasons;
+    this.opIndex = primary ? primary.opIndex : null;
+    this.reason = primary ? primary.code : null;
+    this.item = primary && primary.item !== undefined ? primary.item : undefined;
+    if (cause) {
+      this.cause = cause;
+    }
+  }
+}
+
 module.exports = {
   BaoError,
   ConfigurationError,
@@ -111,4 +131,5 @@ module.exports = {
   ConditionalError,
   DataFormatError,
   DetachedInstanceError,
+  TransactionCanceledError,
 };

@@ -18,6 +18,21 @@ const {
 } = require("../exceptions");
 const { computeSearchTextUpdate } = require("../utils/search-text");
 const { SEARCH_TEXT_FIELD, GID_SEPARATOR } = require("../constants");
+const { TRANSACT_OP } = require("../transact");
+
+function withReturnValuesOnFailure(transactItem) {
+  const [action] = Object.keys(transactItem);
+  const params = transactItem[action];
+  if (params && params.ConditionExpression) {
+    return {
+      [action]: {
+        ...params,
+        ReturnValuesOnConditionCheckFailure: "ALL_OLD",
+      },
+    };
+  }
+  return transactItem;
+}
 
 /**
  * AND a guard onto an optional ConditionExpression. The existing expression
@@ -51,16 +66,26 @@ const MutationMethods = {
    * @param {Object} jsUpdates - The data to create the item with.
    * @returns {Promise<Object>} Returns a promise that resolves to the created item.
    */
-  async create(jsUpdates) {
-    await pluginManager.executeHooks(this.name, "beforeSave", jsUpdates, {
+  async create(jsUpdates, options = {}) {
+    const createOptions = {
       isNew: true,
-    });
-    const result = await this._saveItem(null, jsUpdates, { isNew: true });
+      ...options,
+    };
+    await pluginManager.executeHooks(
+      this.name,
+      "beforeSave",
+      jsUpdates,
+      createOptions,
+    );
+    const result = await this._saveItem(null, jsUpdates, createOptions);
 
     logger.debug("create() - result", result);
-    await pluginManager.executeHooks(this.name, "afterSave", result, {
-      isNew: true,
-    });
+    await pluginManager.executeHooks(
+      this.name,
+      "afterSave",
+      result,
+      createOptions,
+    );
     return result;
   },
 
@@ -111,6 +136,91 @@ const MutationMethods = {
   },
 
   /**
+   * @private
+   */
+  async _prepareDelete(primaryId, options = {}) {
+    const canonicalId = this._canonicalPrimaryId(primaryId);
+
+    // The row is read first only when the delete needs its contents: to
+    // find unique-constraint values to clean up, or (mid key migration) to
+    // learn which key shape the row actually lives at. Otherwise the key is
+    // derived from the id and a single conditional DeleteItem does the work.
+    const uniqueConstraints = Object.values(this.uniqueConstraints || {});
+    const needsRead =
+      uniqueConstraints.length > 0 || this._writesInPlaceWhileMigrating();
+
+    let item = null;
+    let key;
+    if (needsRead) {
+      item = await this.find(primaryId, { batchDelay: 0 });
+      if (!item.exists()) {
+        throw new ItemNotFoundError("Item not found", primaryId);
+      }
+      key = { _pk: item._dyData._pk, _sk: item._dyData._sk };
+    } else {
+      key = this._getDyKeyForPkSk(this._parsePrimaryId(primaryId));
+    }
+
+    const deleteParams = {
+      TableName: this.table,
+      Key: key,
+    };
+
+    if (options.condition) {
+      const builder = new FilterExpressionBuilder();
+      const filterExpression = builder.build(options.condition, this);
+
+      if (filterExpression) {
+        deleteParams.ConditionExpression = filterExpression.FilterExpression;
+        deleteParams.ExpressionAttributeNames =
+          filterExpression.ExpressionAttributeNames;
+        deleteParams.ExpressionAttributeValues =
+          filterExpression.ExpressionAttributeValues;
+      }
+    }
+
+    let existsGuard = false;
+    if (!item) {
+      this._addExistsGuard(deleteParams);
+      existsGuard = true;
+    }
+
+    const uniqueTransactItems = [];
+    const uniqueItemMeta = [];
+    if (item !== null) {
+      for (const constraint of uniqueConstraints) {
+        const value = item[constraint.field];
+        if (value) {
+          const constraintOp = await this._removeUniqueConstraint(
+            constraint.field,
+            value,
+            item.getPrimaryId(),
+            constraint.constraintId,
+          );
+          uniqueTransactItems.push(constraintOp);
+          uniqueItemMeta.push({
+            role: "unique_delete",
+            constraintField: constraint.field,
+            hasExistsGuard: false,
+          });
+        }
+      }
+    }
+
+    const hasConstraintsToClean = uniqueTransactItems.length > 0;
+
+    return {
+      canonicalId,
+      item,
+      hasConstraintsToClean,
+      deleteParams,
+      existsGuard,
+      uniqueTransactItems,
+      uniqueItemMeta,
+    };
+  },
+
+  /**
    *@memberof BaoModel
    * @description
    * Delete an existing item in the database.
@@ -150,33 +260,8 @@ const MutationMethods = {
       options,
     );
 
-    // The row is read first only when the delete needs its contents: to
-    // find unique-constraint values to clean up, or (mid key migration) to
-    // learn which key shape the row actually lives at. Otherwise the key is
-    // derived from the id and a single conditional DeleteItem does the work.
-    const uniqueConstraints = Object.values(this.uniqueConstraints || {});
-    const needsRead =
-      uniqueConstraints.length > 0 || this._writesInPlaceWhileMigrating();
-
-    let item = null;
-    let key;
-    if (needsRead) {
-      item = await this.find(primaryId, { batchDelay: 0 });
-      if (!item.exists()) {
-        throw new ItemNotFoundError("Item not found", primaryId);
-      }
-      key = { _pk: item._dyData._pk, _sk: item._dyData._sk };
-    } else {
-      key = this._getDyKeyForPkSk(this._parsePrimaryId(primaryId));
-    }
-
-    // Check if we need to clean up any unique constraints
-    const hasConstraintsToClean =
-      item !== null &&
-      uniqueConstraints.some((constraint) => {
-        const value = item[constraint.field];
-        return value != null;
-      });
+    const { item, hasConstraintsToClean, deleteParams, uniqueTransactItems } =
+      await this._prepareDelete(primaryId, options);
 
     try {
       let response;
@@ -184,44 +269,9 @@ const MutationMethods = {
       if (hasConstraintsToClean) {
         // Transaction path - handle unique constraint cleanup
         const transactItems = [
-          {
-            Delete: {
-              TableName: this.table,
-              Key: key,
-            },
-          },
+          { Delete: deleteParams },
+          ...uniqueTransactItems,
         ];
-
-        // Add condition if specified
-        if (options.condition) {
-          const builder = new FilterExpressionBuilder();
-          const filterExpression = builder.build(options.condition, this);
-
-          if (filterExpression) {
-            transactItems[0].Delete = {
-              ...transactItems[0].Delete,
-              ConditionExpression: filterExpression.FilterExpression,
-              ExpressionAttributeNames:
-                filterExpression.ExpressionAttributeNames,
-              ExpressionAttributeValues:
-                filterExpression.ExpressionAttributeValues,
-            };
-          }
-        }
-
-        // Add unique constraint cleanup operations
-        for (const constraint of uniqueConstraints) {
-          const value = item[constraint.field];
-          if (value) {
-            const constraintOp = await this._removeUniqueConstraint(
-              constraint.field,
-              value,
-              item.getPrimaryId(),
-              constraint.constraintId,
-            );
-            transactItems.push(constraintOp);
-          }
-        }
 
         // The token makes a retry after a lost response a no-op instead of
         // applying the transaction twice.
@@ -237,36 +287,14 @@ const MutationMethods = {
         );
       } else {
         // Fast path - simple delete
-        const deleteParams = {
-          TableName: this.table,
-          Key: key,
-          ReturnValues: "ALL_OLD",
-          ReturnConsumedCapacity: "TOTAL",
-        };
-
-        // Add condition if specified
-        if (options.condition) {
-          const builder = new FilterExpressionBuilder();
-          const filterExpression = builder.build(options.condition, this);
-
-          if (filterExpression) {
-            deleteParams.ConditionExpression =
-              filterExpression.FilterExpression;
-            deleteParams.ExpressionAttributeNames =
-              filterExpression.ExpressionAttributeNames;
-            deleteParams.ExpressionAttributeValues =
-              filterExpression.ExpressionAttributeValues;
-          }
-        }
-
-        // Without a pre-read, the item's existence is checked by the delete
-        // itself; a failure is mapped to ItemNotFoundError in the catch below.
-        if (!item) {
-          this._addExistsGuard(deleteParams);
-        }
-
         response = await retryOperation(() =>
-          this.documentClient.send(new DeleteCommand(deleteParams)),
+          this.documentClient.send(
+            new DeleteCommand({
+              ...deleteParams,
+              ReturnValues: "ALL_OLD",
+              ReturnConsumedCapacity: "TOTAL",
+            }),
+          ),
         );
       }
 
@@ -545,18 +573,308 @@ const MutationMethods = {
   },
 
   /**
-   *@memberof BaoModel
-   * @private
+   * @memberof BaoModel
    * @description
-   * Save an item to the database.
-   * @param {string} primaryId - The primary ID of the item to save.
-   * @param {Object} jsUpdates - The data to save the item with.
-   * @param {Object} [options] - Additional options for the save operation.
-   * @param {boolean} [options.isNew=false] - Whether this is a new item being created. Internal use only.
-   * @param {Object} [options.instanceObj=null] - Existing model instance, if any. Internal use only.
-   * @returns {Promise<Object>} Returns a promise that resolves to the saved item.
+   * Build a deferred create operation for use with {@link transact}.
+   * @param {Object} jsUpdates - Data to create the item with.
+   * @param {Object} [options] - Optional condition options.
+   * @returns {Object} Op descriptor for transact().
    */
-  async _saveItem(primaryId, jsUpdates, options = {}) {
+  createOp(jsUpdates, options = {}) {
+    if (!jsUpdates || typeof jsUpdates !== "object" || Array.isArray(jsUpdates)) {
+      throw new ValidationError("createOp() requires a data object");
+    }
+    const tenantId = this.manager.getTenantId();
+    const model = this;
+    const table = this.table;
+    const documentClient = this.documentClient;
+    const dataCopy = { ...jsUpdates };
+    const opOptions = { ...options };
+
+    return {
+      [TRANSACT_OP]: true,
+      type: "create",
+      model,
+      tenantId,
+      table,
+      documentClient,
+      async _prepare() {
+        const hookOptions = { isNew: true, ...opOptions };
+        const working = { ...dataCopy };
+        await pluginManager.executeHooks(
+          model.name,
+          "beforeSave",
+          working,
+          hookOptions,
+        );
+        const prepared = await model._prepareSave(null, working, hookOptions);
+        const transactItems = [
+          ...prepared.uniqueTransactItems.map(withReturnValuesOnFailure),
+          withReturnValuesOnFailure({ Update: prepared.updateParams }),
+        ];
+        const itemMeta = [
+          ...prepared.uniqueItemMeta,
+          { role: "main", hasExistsGuard: false },
+        ];
+        const localResult = model._buildLocalSavedItem(
+          true,
+          null,
+          prepared.dyKey,
+          prepared.dyUpdatesToSave,
+        );
+        return {
+          type: "create",
+          model,
+          tenantId,
+          primaryId: prepared.primaryId,
+          transactItems,
+          itemMeta,
+          localResult,
+          hookOptions,
+          hasAtomicOps: prepared.hasAtomicOps,
+        };
+      },
+    };
+  },
+
+  /**
+   * @memberof BaoModel
+   * @description
+   * Build a deferred update operation for use with {@link transact}.
+   * @param {string|Object} primaryId - Primary ID of the item to update.
+   * @param {Object} jsUpdates - Changes to apply.
+   * @param {Object} [options] - Same options as {@link BaoModel.update}.
+   * @returns {Object} Op descriptor for transact().
+   */
+  updateOp(primaryId, jsUpdates, options = {}) {
+    if (primaryId === undefined || primaryId === null) {
+      throw new ValidationError("updateOp() requires a primaryId");
+    }
+    if (!jsUpdates || typeof jsUpdates !== "object" || Array.isArray(jsUpdates)) {
+      throw new ValidationError("updateOp() requires an updates object");
+    }
+    const tenantId = this.manager.getTenantId();
+    const model = this;
+    const table = this.table;
+    const documentClient = this.documentClient;
+    const updatesCopy = { ...jsUpdates };
+    const opOptions = { ...options };
+
+    return {
+      [TRANSACT_OP]: true,
+      type: "update",
+      model,
+      tenantId,
+      table,
+      documentClient,
+      async _prepare() {
+        const hookOptions = { isNew: false, ...opOptions };
+        const working = { ...updatesCopy };
+        await pluginManager.executeHooks(
+          model.name,
+          "beforeSave",
+          working,
+          hookOptions,
+        );
+        const prepared = await model._prepareSave(
+          primaryId,
+          working,
+          hookOptions,
+        );
+        const transactItems = [
+          ...prepared.uniqueTransactItems.map(withReturnValuesOnFailure),
+          withReturnValuesOnFailure({ Update: prepared.updateParams }),
+        ];
+        const itemMeta = [
+          ...prepared.uniqueItemMeta,
+          { role: "main", hasExistsGuard: prepared.existsGuard },
+        ];
+        const localResult =
+          prepared.currentItem && !prepared.hasAtomicOps
+            ? model._buildLocalSavedItem(
+                false,
+                prepared.currentItem,
+                prepared.dyKey,
+                prepared.dyUpdatesToSave,
+              )
+            : null;
+        return {
+          type: "update",
+          model,
+          tenantId,
+          primaryId: prepared.primaryId,
+          transactItems,
+          itemMeta,
+          localResult,
+          hookOptions,
+          hasAtomicOps: prepared.hasAtomicOps,
+        };
+      },
+    };
+  },
+
+  /**
+   * @memberof BaoModel
+   * @description
+   * Build a deferred delete operation for use with {@link transact}.
+   * @param {string|Object} primaryId - Primary ID of the item to delete.
+   * @param {Object} [options] - Same options as {@link BaoModel.delete}.
+   * @returns {Object} Op descriptor for transact().
+   */
+  deleteOp(primaryId, options = {}) {
+    if (primaryId === undefined || primaryId === null) {
+      throw new ValidationError("deleteOp() requires a primaryId");
+    }
+    const tenantId = this.manager.getTenantId();
+    const model = this;
+    const table = this.table;
+    const documentClient = this.documentClient;
+    const opOptions = { ...options };
+
+    return {
+      [TRANSACT_OP]: true,
+      type: "delete",
+      model,
+      tenantId,
+      table,
+      documentClient,
+      async _prepare() {
+        const canonicalId = model._canonicalPrimaryId(primaryId);
+        await pluginManager.executeHooks(
+          model.name,
+          "beforeDelete",
+          canonicalId,
+          opOptions,
+        );
+        const prepared = await model._prepareDelete(primaryId, opOptions);
+        const transactItems = [
+          withReturnValuesOnFailure({ Delete: prepared.deleteParams }),
+          ...prepared.uniqueTransactItems.map(withReturnValuesOnFailure),
+        ];
+        const itemMeta = [
+          { role: "main", hasExistsGuard: prepared.existsGuard },
+          ...prepared.uniqueItemMeta,
+        ];
+        return {
+          type: "delete",
+          model,
+          tenantId,
+          primaryId: prepared.canonicalId,
+          transactItems,
+          itemMeta,
+          localResult: prepared.item,
+          hookOptions: opOptions,
+          hasAtomicOps: false,
+        };
+      },
+    };
+  },
+
+  /**
+   * @memberof BaoModel
+   * @description
+   * Build a deferred ConditionCheck (read-only assertion) for use with {@link transact}.
+   * @param {string|Object} primaryId - Primary ID of the item to check.
+   * @param {Object} condition - Filter-style condition that must hold.
+   * @returns {Object} Op descriptor for transact().
+   */
+  conditionCheckOp(primaryId, condition) {
+    if (primaryId === undefined || primaryId === null) {
+      throw new ValidationError("conditionCheckOp() requires a primaryId");
+    }
+    if (
+      !condition ||
+      typeof condition !== "object" ||
+      Array.isArray(condition) ||
+      Object.keys(condition).length === 0
+    ) {
+      throw new ValidationError(
+        "conditionCheckOp() requires a non-empty condition object",
+      );
+    }
+    const tenantId = this.manager.getTenantId();
+    const model = this;
+    const table = this.table;
+    const documentClient = this.documentClient;
+
+    return {
+      [TRANSACT_OP]: true,
+      type: "conditionCheck",
+      model,
+      tenantId,
+      table,
+      documentClient,
+      async _prepare() {
+        const canonicalId = model._canonicalPrimaryId(primaryId);
+        let key;
+        if (model._writesInPlaceWhileMigrating()) {
+          const existing = await model.find(canonicalId, { batchDelay: 0 });
+          key = existing.exists()
+            ? { _pk: existing._dyData._pk, _sk: existing._dyData._sk }
+            : model._getDyKeyForPkSk(model._parsePrimaryId(canonicalId));
+        } else {
+          key = model._getDyKeyForPkSk(model._parsePrimaryId(canonicalId));
+        }
+
+        const builder = new FilterExpressionBuilder();
+        const filterExpression = builder.build(condition, model);
+        if (!filterExpression) {
+          throw new ValidationError(
+            "conditionCheckOp() requires a non-empty condition object",
+          );
+        }
+
+        const checkParams = {
+          TableName: model.table,
+          Key: key,
+          ConditionExpression: filterExpression.FilterExpression,
+          ReturnValuesOnConditionCheckFailure: "ALL_OLD",
+        };
+        if (Object.keys(filterExpression.ExpressionAttributeNames).length > 0) {
+          checkParams.ExpressionAttributeNames =
+            filterExpression.ExpressionAttributeNames;
+        }
+        if (
+          Object.keys(filterExpression.ExpressionAttributeValues).length > 0
+        ) {
+          checkParams.ExpressionAttributeValues =
+            filterExpression.ExpressionAttributeValues;
+        }
+
+        return {
+          type: "conditionCheck",
+          model,
+          tenantId,
+          primaryId: canonicalId,
+          transactItems: [{ ConditionCheck: checkParams }],
+          itemMeta: [{ role: "main", hasExistsGuard: false }],
+          localResult: null,
+          hookOptions: null,
+          hasAtomicOps: false,
+        };
+      },
+    };
+  },
+
+  _buildLocalSavedItem(isNew, currentItem, dyKey, dyUpdatesToSave) {
+    const base = isNew
+      ? {}
+      : currentItem.isLoaded()
+        ? currentItem._loadedDyData
+        : currentItem._dyData;
+    const storedItem = { ...base, ...dyKey };
+    for (const [key, value] of Object.entries(dyUpdatesToSave)) {
+      if (value === undefined) continue;
+      if (value === null) {
+        delete storedItem[key];
+      } else {
+        storedItem[key] = value;
+      }
+    }
+    return this._createFromDyItem(storedItem);
+  },
+
+  async _prepareSave(primaryId, jsUpdates, options = {}) {
     const { isNew = false, instanceObj = null, forceReindex = false } = options;
 
     // The id is used as a string below (iteration keys, the relatedId on
@@ -570,7 +888,8 @@ const MutationMethods = {
 
     let currentItem = isNew ? null : instanceObj;
 
-    const transactItems = [];
+    const uniqueTransactItems = [];
+    const uniqueItemMeta = [];
     const dyUpdatesToSave = {};
     const indexComputationData = {};
     let hasUniqueConstraintChanges = false;
@@ -760,7 +1079,7 @@ const MutationMethods = {
 
         // Remove old constraint if updating
         if (currentItem && dyCurrentValue) {
-          transactItems.push(
+          uniqueTransactItems.push(
             await this._removeUniqueConstraint(
               fieldName,
               dyCurrentValue,
@@ -768,11 +1087,16 @@ const MutationMethods = {
               constraint.constraintId,
             ),
           );
+          uniqueItemMeta.push({
+            role: "unique_delete",
+            constraintField: fieldName,
+            hasExistsGuard: false,
+          });
         }
 
         // Add new constraint unless value is null (clearing field removes constraint)
         if (dyNewValue !== null) {
-          transactItems.push(
+          uniqueTransactItems.push(
             await this._createUniqueConstraint(
               fieldName,
               dyNewValue,
@@ -780,6 +1104,11 @@ const MutationMethods = {
               constraint.constraintId,
             ),
           );
+          uniqueItemMeta.push({
+            role: "unique_create",
+            constraintField: fieldName,
+            hasExistsGuard: false,
+          });
         }
       } else if (dyNewValue !== undefined && currentItem) {
         // Re-sending the unchanged value writes no constraint rows, so guard
@@ -855,7 +1184,6 @@ const MutationMethods = {
       TableName: this.table,
       Key: writeKey,
       UpdateExpression: updateExpression,
-      ReturnValues: "ALL_NEW",
     };
 
     if (Object.keys(names).length > 0) {
@@ -956,14 +1284,58 @@ const MutationMethods = {
     const dyKey = writeKey;
     logger.debug("dyKey", dyKey);
 
+    return {
+      primaryId,
+      dyKey,
+      dyUpdatesToSave,
+      currentItem,
+      consumedCapacity,
+      hasUniqueConstraintChanges,
+      uniqueTransactItems,
+      uniqueItemMeta,
+      updateParams,
+      hasAtomicOps,
+      existsGuard,
+    };
+  },
+
+  /**
+   *@memberof BaoModel
+   * @private
+   * @description
+   * Save an item to the database.
+   * @param {string} primaryId - The primary ID of the item to save.
+   * @param {Object} jsUpdates - The data to save the item with.
+   * @param {Object} [options] - Additional options for the save operation.
+   * @param {boolean} [options.isNew=false] - Whether this is a new item being created. Internal use only.
+   * @param {Object} [options.instanceObj=null] - Existing model instance, if any. Internal use only.
+   * @returns {Promise<Object>} Returns a promise that resolves to the saved item.
+   */
+  async _saveItem(primaryId, jsUpdates, options = {}) {
+    const { isNew = false } = options;
+    const prepared = await this._prepareSave(primaryId, jsUpdates, options);
+    const {
+      dyKey,
+      dyUpdatesToSave,
+      currentItem,
+      consumedCapacity,
+      hasUniqueConstraintChanges,
+      uniqueTransactItems,
+      updateParams,
+      hasAtomicOps,
+      existsGuard,
+    } = prepared;
+    primaryId = prepared.primaryId;
+
     try {
       let response;
 
       if (hasUniqueConstraintChanges) {
         // Use transaction if we have unique constraint changes
-        transactItems.push({
-          Update: updateParams,
-        });
+        const transactItems = [
+          ...uniqueTransactItems,
+          { Update: updateParams },
+        ];
 
         if (logger.isDebugEnabled()) {
           logger.debug("transactItems", JSON.stringify(transactItems, null, 2));
@@ -995,21 +1367,12 @@ const MutationMethods = {
         // loader cache, which still holds the pre-update row.
         let savedItem;
         if (isNew || !hasAtomicOps) {
-          const base = isNew
-            ? {}
-            : currentItem.isLoaded()
-              ? currentItem._loadedDyData
-              : currentItem._dyData;
-          const storedItem = { ...base, ...dyKey };
-          for (const [key, value] of Object.entries(dyUpdatesToSave)) {
-            if (value === undefined) continue;
-            if (value === null) {
-              delete storedItem[key];
-            } else {
-              storedItem[key] = value;
-            }
-          }
-          savedItem = this._createFromDyItem(storedItem);
+          savedItem = this._buildLocalSavedItem(
+            isNew,
+            currentItem,
+            dyKey,
+            dyUpdatesToSave,
+          );
         } else {
           const readOptions = { batchDelay: 0, bypassCache: true };
           savedItem = await this.find(primaryId, readOptions);
@@ -1052,6 +1415,7 @@ const MutationMethods = {
           this.documentClient.send(
             new UpdateCommand({
               ...updateParams,
+              ReturnValues: "ALL_NEW",
               ReturnConsumedCapacity: "TOTAL",
             }),
           );

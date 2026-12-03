@@ -238,7 +238,12 @@ class DynamoDBClient {
       
       // Add specific properties based on error type
       if (errorName === 'TransactionCanceledException' && errorBody.CancellationReasons) {
-        error.CancellationReasons = errorBody.CancellationReasons;
+        error.CancellationReasons = errorBody.CancellationReasons.map(reason => {
+          if (reason && reason.Item) {
+            return { ...reason, Item: unmarshallItem(reason.Item) };
+          }
+          return reason;
+        });
       }
 
       // With ReturnValuesOnConditionCheckFailure, a failed condition check
@@ -419,6 +424,23 @@ class DynamoDBDocumentClient {
                   marshalledValues[key] = marshall(item.Delete.ExpressionAttributeValues[key]);
                 });
                 newItem.Delete.ExpressionAttributeValues = marshalledValues;
+              }
+            }
+            if (item.ConditionCheck) {
+              const checkKey = {};
+              Object.keys(item.ConditionCheck.Key).forEach(key => {
+                checkKey[key] = marshall(item.ConditionCheck.Key[key]);
+              });
+              newItem.ConditionCheck = {
+                ...item.ConditionCheck,
+                Key: checkKey
+              };
+              if (item.ConditionCheck.ExpressionAttributeValues) {
+                const marshalledValues = {};
+                Object.keys(item.ConditionCheck.ExpressionAttributeValues).forEach(key => {
+                  marshalledValues[key] = marshall(item.ConditionCheck.ExpressionAttributeValues[key]);
+                });
+                newItem.ConditionCheck.ExpressionAttributeValues = marshalledValues;
               }
             }
             return newItem;

@@ -21,6 +21,7 @@ const {
   runWithBatchContext,
   getBatchContextCapacity,
 } = require("./mixins/batch-loading-mixin");
+const { transact } = require("./transact");
 
 function findModelFiles(dir) {
   let results = [];
@@ -228,6 +229,9 @@ const firstExport = {
   // Batch context for Cloudflare Workers
   runWithBatchContext,
   getBatchContextCapacity,
+
+  // Multi-model transactions
+  transact,
 
   // Configurations
   PrimaryKeyConfig,

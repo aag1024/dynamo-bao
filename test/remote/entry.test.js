@@ -88,6 +88,7 @@ describe("dynamo-bao/remote entry point", () => {
         "initModels",
         "models",
         "runWithBatchContext",
+        "transact",
       ].sort(),
     );
   });

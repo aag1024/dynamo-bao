@@ -233,7 +233,7 @@ try {
     Document.updateOp(
       docId,
       { directShareCount: "+1" },
-      { condition: { directShareCount: { $lt: 1000 } } },
+      { condition: { directShareCount: { $lt: 1000 } }, quiet: true },
     ),
     DocumentPermission.createOp({ docId, userId, role: "editor" }),
   ]);
@@ -247,6 +247,7 @@ try {
 - All-or-nothing commit with unique-constraint items, GSI keys, iteration keys, generated fields, and tenant prefixes built identically to single-item writes.
 - Maps `TransactionCanceledException` reasons back to logical op indexes (including `ReturnValuesOnConditionCheckFailure` items) and retries `TransactionConflict` with jittered backoff.
 - Runs `afterSave`/`afterDelete` hooks once per op in order only after commit, invalidates the request batch context cache, and refuses mixed tenants, duplicate keys, or more than 100 items.
+- Pass `quiet: true` on `updateOp` or `update` to write only named plain attributes without touching `modifiedAt`/`version` or firing `beforeSave`/`afterSave` hooks.
 
 See [tutorial 12](tutorials/12-transactions.md) for full details, options, error shapes, and limits.
 

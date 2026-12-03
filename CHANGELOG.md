@@ -9,6 +9,37 @@ Each version heading links to the tag that was published to npm. Entries before
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-03
+
+Semver minor (0.12.0). Adds the `quiet: true` option on `Model.updateOp()` and
+`Model.update()` for bookkeeping updates that write only the named plain
+attributes; nothing existing changes behavior.
+
+**Key format: no key code changed.** Primary keys, GSI keys, unique
+constraint keys, iteration keys, `_searchText`, and tenant prefixes are built
+identically to 0.11.0.
+
+### Added
+
+- **`quiet: true` option on `Model.updateOp()` and `Model.update()`**:
+  - Writes only the named plain attributes (`ADD`, `SET`, `REMOVE`), skipping
+    `updateBeforeSave` field stamps (`ModifiedDateField`, `VersionField`, etc.)
+    and `_iter_*` rewrites — avoiding unwanted `modifiedAt` bumps and
+    unnecessary GSI pre-reads when `modifiedAt` is indexed.
+  - Skips `beforeSave` and `afterSave` hooks (and any `afterSave` read-back in
+    `transact()`) for that op while leaving other ops in the same transaction
+    unaffected.
+  - Preserves `condition`, the `attribute_exists` existence guard on missing
+    items, and request batch context cache eviction/priming.
+  - Refuses with `ValidationError` before sending if any named field is a
+    primary key, index key, unique-constraint field, search-text source,
+    server-generated (`VersionField`), immutable (`CreateDateField`), unknown,
+    empty, or combined with `forceReindex: true`. Also refused on `create()`,
+    `createOp()`, and `save()`.
+  - Handles no-op `StringSetField` quiet updates cleanly via `ConditionCheck`
+    without emitting an empty `UpdateExpression`.
+- Updated `tutorials/12-transactions.md`, `README.md`, and generated JSDoc.
+
 ## [0.11.0] - 2026-12-03
 
 Semver minor (0.11.0). Adds multi-model atomic transactions via
@@ -699,7 +730,8 @@ Initial release: single-table models with fields, GSIs, unique constraints,
 related fields, counters, TTL, filters, pagination, batch loading, hooks,
 YAML codegen and a table creation tool.
 
-[Unreleased]: https://github.com/aag1024/dynamo-bao/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/aag1024/dynamo-bao/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/aag1024/dynamo-bao/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/aag1024/dynamo-bao/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/aag1024/dynamo-bao/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/aag1024/dynamo-bao/compare/v0.8.2...v0.9.0

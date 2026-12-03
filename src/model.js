@@ -1449,6 +1449,11 @@ class BaoModel {
    */
   async save(options = {}) {
     assertAttached(this, "save");
+    if (options.quiet) {
+      throw new ValidationError(
+        "quiet: true is only supported on update and updateOp",
+      );
+    }
     const { forceReindex = false, ...otherOptions } = options;
 
     if (!forceReindex && !this.hasChanges() && this.isLoaded()) {

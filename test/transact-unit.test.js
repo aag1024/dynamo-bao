@@ -13,6 +13,7 @@ const {
 } = require("../src/model");
 const {
   StringField,
+  StringSetField,
   CounterField,
   UlidField,
   CreateDateField,
@@ -22,6 +23,7 @@ const {
 const {
   ValidationError,
   ConfigurationError,
+  ConditionalError,
   TransactionCanceledError,
 } = require("../src/exceptions");
 const {
@@ -30,7 +32,12 @@ const {
   TransactWriteCommand,
 } = require("../src/dynamodb-client");
 const { bindModelsToTenant } = require("../src/remote");
-const { GSI_INDEX_ID1, UNIQUE_CONSTRAINT_ID1 } = require("../src/constants");
+const { pluginManager } = require("../src/plugin-manager");
+const {
+  GSI_INDEX_ID1,
+  GSI_INDEX_ID2,
+  UNIQUE_CONSTRAINT_ID1,
+} = require("../src/constants");
 const { ulid } = require("ulid");
 
 class UnitDoc extends BaoModel {
@@ -41,6 +48,8 @@ class UnitDoc extends BaoModel {
   static fields = {
     docId: UlidField({ autoAssign: true }),
     title: StringField({ required: true }),
+    note: StringField(),
+    tags: StringSetField(),
     status: StringField({ defaultValue: "draft" }),
     directShareCount: CounterField({ defaultValue: 0 }),
     version: VersionField(),
@@ -51,6 +60,27 @@ class UnitDoc extends BaoModel {
   static primaryKey = PrimaryKeyConfig("docId");
   static indexes = {
     byStatus: IndexConfig("status", "docId", GSI_INDEX_ID1),
+  };
+}
+
+class UnitSearchDoc extends BaoModel {
+  static modelPrefix = "usdoc";
+  static iterable = true;
+  static iterationBuckets = 1;
+  static searchable = true;
+  static searchConfig = { fields: ["title"] };
+
+  static fields = {
+    docId: UlidField({ autoAssign: true }),
+    title: StringField({ required: true }),
+    status: StringField({ defaultValue: "draft" }),
+    directShareCount: CounterField({ defaultValue: 0 }),
+    modifiedAt: ModifiedDateField(),
+  };
+
+  static primaryKey = PrimaryKeyConfig("docId");
+  static indexes = {
+    byModified: IndexConfig("status", "modifiedAt", GSI_INDEX_ID2),
   };
 }
 
@@ -178,7 +208,7 @@ describe("DynamoDB client transaction support", () => {
 });
 
 describe("transact() unit tests", () => {
-  const MODELS = [UnitDoc, UnitUser, UnitPerm];
+  const MODELS = [UnitDoc, UnitUser, UnitPerm, UnitSearchDoc];
   let mockClient;
 
   beforeEach(() => {
@@ -187,7 +217,7 @@ describe("transact() unit tests", () => {
       aws: { region: "us-west-2" },
       db: { tableName: "mock-table" },
       tenancy: { enabled: false },
-      models: { UnitDoc, UnitUser, UnitPerm },
+      models: { UnitDoc, UnitUser, UnitPerm, UnitSearchDoc },
     });
     expect(manager).toBeDefined();
     mockClient = attachMockClient(MODELS, async () => ({
@@ -196,6 +226,10 @@ describe("transact() unit tests", () => {
   });
 
   afterEach(() => {
+    for (const M of MODELS) {
+      pluginManager.plugins.delete(M.name);
+      pluginManager.methods.delete(M.name);
+    }
     TenantContext.reset();
   });
 
@@ -862,6 +896,386 @@ describe("transact() unit tests", () => {
       }
       const items2 = mockClient.send.mock.calls[1][0].input.TransactItems;
       expect(items2[0].Update.Key._pk).toBe(`udoc#${id2}`);
+    });
+  });
+
+  describe("quiet: true on updateOp and update", () => {
+    test("quiet updateOp writes only named attributes (no modifiedAt, version, or _iter keys) and does zero pre-reads even when modifiedAt is indexed", async () => {
+      const docId = ulid();
+      const searchDocId = ulid();
+      const commands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        commands.push(cmd);
+        return { ConsumedCapacity: [{ TableName: "mock-table", CapacityUnits: 4 }] };
+      });
+
+      await transact([
+        UnitDoc.updateOp(
+          docId,
+          { directShareCount: "+1" },
+          {
+            condition: {
+              $or: [
+                { directShareCount: { $exists: false } },
+                { directShareCount: { $lt: 1000 } },
+              ],
+            },
+            quiet: true,
+          },
+        ),
+        UnitSearchDoc.updateOp(
+          searchDocId,
+          { directShareCount: "+1" },
+          { quiet: true },
+        ),
+      ]);
+
+      // Zero GetCommand pre-reads — only the single TransactWriteCommand
+      expect(commands.map((c) => c.constructor.name)).toEqual([
+        "TransactWriteCommand",
+      ]);
+
+      const [docItem, searchItem] = commands[0].input.TransactItems;
+      expect(docItem.Update.UpdateExpression).toBe(
+        "ADD #directShareCount :directShareCount",
+      );
+      expect(docItem.Update.ExpressionAttributeNames).toMatchObject({
+        "#directShareCount": "directShareCount",
+        "#__existsPk": "_pk",
+      });
+      expect(docItem.Update.ExpressionAttributeNames).not.toHaveProperty(
+        "#modifiedAt",
+      );
+      expect(docItem.Update.ExpressionAttributeNames).not.toHaveProperty(
+        "#version",
+      );
+      expect(docItem.Update.ExpressionAttributeNames).not.toHaveProperty(
+        "#_iter_pk",
+      );
+      expect(docItem.Update.ConditionExpression).toBe(
+        "(attribute_not_exists(#__f1) OR #__f2 < :__f1) AND attribute_exists(#__existsPk)",
+      );
+      expect(docItem.Update.ReturnValuesOnConditionCheckFailure).toBe("ALL_OLD");
+
+      // UnitSearchDoc has a GSI on modifiedAt, yet quiet update touches ONLY directShareCount
+      expect(searchItem.Update.UpdateExpression).toBe(
+        "ADD #directShareCount :directShareCount",
+      );
+      expect(searchItem.Update.ExpressionAttributeNames).not.toHaveProperty(
+        "#modifiedAt",
+      );
+      expect(searchItem.Update.ExpressionAttributeNames).not.toHaveProperty(
+        "#_gsi2_pk",
+      );
+    });
+
+    test("quiet updateOp supports SET and REMOVE on plain attributes", async () => {
+      const id = ulid();
+      const commands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        commands.push(cmd);
+        return { ConsumedCapacity: [{ TableName: "mock-table", CapacityUnits: 2 }] };
+      });
+
+      await transact([
+        UnitDoc.updateOp(id, { title: "Quiet Title", note: null }, { quiet: true }),
+      ]);
+
+      const upd = commands[0].input.TransactItems[0].Update;
+      expect(upd.UpdateExpression).toBe("SET #title = :title REMOVE #note");
+      expect(upd.ExpressionAttributeNames).not.toHaveProperty("#modifiedAt");
+      expect(upd.ExpressionAttributeNames).not.toHaveProperty("#version");
+    });
+
+    test("quiet updateOp skips beforeSave/afterSave and read-back for that op while firing hooks for other ops", async () => {
+      const id = ulid();
+      const calls = [];
+      UnitDoc.registerPlugin({
+        async beforeSave() {
+          calls.push("doc:beforeSave");
+        },
+        async afterSave() {
+          calls.push("doc:afterSave");
+        },
+      });
+      UnitPerm.registerPlugin({
+        async beforeSave() {
+          calls.push("perm:beforeSave");
+        },
+        async afterSave() {
+          calls.push("perm:afterSave");
+        },
+      });
+
+      const commands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        commands.push(cmd.constructor.name);
+        return { ConsumedCapacity: [{ TableName: "mock-table", CapacityUnits: 4 }] };
+      });
+
+      await transact([
+        UnitDoc.updateOp(id, { directShareCount: "+1" }, { quiet: true }),
+        UnitPerm.createOp({ docId: id, userId: "u1", role: "editor" }),
+      ]);
+
+      expect(calls).toEqual(["perm:beforeSave", "perm:afterSave"]);
+      // No GetCommand read-back for UnitDoc even though it has an afterSave hook
+      expect(commands).toEqual(["TransactWriteCommand"]);
+    });
+
+    test("single-item update(..., { quiet: true }) writes only named attributes and skips hooks", async () => {
+      const id = ulid();
+      const calls = [];
+      UnitDoc.registerPlugin({
+        async beforeSave() {
+          calls.push("beforeSave");
+        },
+        async afterSave() {
+          calls.push("afterSave");
+        },
+      });
+
+      const commands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        commands.push(cmd);
+        return {
+          Attributes: {
+            _pk: `udoc#${id}`,
+            _sk: "udoc",
+            docId: id,
+            title: "Original",
+            directShareCount: 1,
+          },
+          ConsumedCapacity: { TableName: "mock-table", CapacityUnits: 1 },
+        };
+      });
+
+      const res = await UnitDoc.update(
+        id,
+        { directShareCount: "+1" },
+        { condition: { directShareCount: { $lt: 10 } }, quiet: true },
+      );
+
+      expect(res.directShareCount).toBe(1);
+      expect(calls).toEqual([]);
+      expect(commands).toHaveLength(1);
+      expect(commands[0].constructor.name).toBe("UpdateCommand");
+      expect(commands[0].input.UpdateExpression).toBe(
+        "ADD #directShareCount :directShareCount",
+      );
+      expect(commands[0].input.ExpressionAttributeNames).not.toHaveProperty(
+        "#modifiedAt",
+      );
+      expect(commands[0].input.ExpressionAttributeNames).not.toHaveProperty(
+        "#version",
+      );
+      expect(commands[0].input.ExpressionAttributeNames).not.toHaveProperty(
+        "#_iter_pk",
+      );
+    });
+
+    test("refuses quiet updates on primary key, index key, unique constraint, search source, serverGenerated, immutable, unknown, empty, or forceReindex", async () => {
+      const docId = ulid();
+      const userId = ulid();
+      const searchDocId = ulid();
+
+      // Primary key field (even unchanged)
+      expect(() =>
+        UnitDoc.updateOp(docId, { docId }, { quiet: true }),
+      ).toThrow(ValidationError);
+      expect(() =>
+        UnitPerm.updateOp(
+          { docId: "d1", userId: "u1" },
+          { userId: "u1" },
+          { quiet: true },
+        ),
+      ).toThrow(ValidationError);
+
+      // Index key field
+      expect(() =>
+        UnitDoc.updateOp(docId, { status: "published" }, { quiet: true }),
+      ).toThrow(ValidationError);
+
+      // Unique constraint field
+      expect(() =>
+        UnitUser.updateOp(
+          userId,
+          { email: "new@example.com" },
+          { quiet: true },
+        ),
+      ).toThrow(ValidationError);
+
+      // Search-text source field
+      expect(() =>
+        UnitSearchDoc.updateOp(
+          searchDocId,
+          { title: "Changed" },
+          { quiet: true },
+        ),
+      ).toThrow(ValidationError);
+
+      // serverGenerated (VersionField) and immutable (CreateDateField)
+      expect(() =>
+        UnitDoc.updateOp(docId, { version: ulid() }, { quiet: true }),
+      ).toThrow(ValidationError);
+      expect(() =>
+        UnitDoc.updateOp(docId, { createdAt: new Date() }, { quiet: true }),
+      ).toThrow(ValidationError);
+
+      // Unknown field
+      expect(() =>
+        UnitDoc.updateOp(docId, { doesNotExist: 1 }, { quiet: true }),
+      ).toThrow(ValidationError);
+
+      // Empty updates
+      expect(() => UnitDoc.updateOp(docId, {}, { quiet: true })).toThrow(
+        ValidationError,
+      );
+      expect(() =>
+        UnitDoc.updateOp(
+          docId,
+          { directShareCount: undefined },
+          { quiet: true },
+        ),
+      ).toThrow(ValidationError);
+
+      // Contradictory forceReindex
+      expect(() =>
+        UnitDoc.updateOp(
+          docId,
+          { directShareCount: "+1" },
+          { quiet: true, forceReindex: true },
+        ),
+      ).toThrow(ValidationError);
+
+      // Also refused on single-item update()
+      await expect(
+        UnitDoc.update(docId, { status: "published" }, { quiet: true }),
+      ).rejects.toThrow(ValidationError);
+      await expect(
+        UnitUser.update(userId, { email: "x@y.com" }, { quiet: true }),
+      ).rejects.toThrow(ValidationError);
+      await expect(
+        UnitSearchDoc.update(searchDocId, { title: "X" }, { quiet: true }),
+      ).rejects.toThrow(ValidationError);
+      await expect(
+        UnitDoc.update(docId, { docId }, { quiet: true }),
+      ).rejects.toThrow(ValidationError);
+
+      // Also refused on createOp / create
+      expect(() =>
+        UnitDoc.createOp({ title: "New" }, { quiet: true }),
+      ).toThrow(ValidationError);
+      await expect(
+        UnitDoc.create({ title: "New" }, { quiet: true }),
+      ).rejects.toThrow(ValidationError);
+
+      expect(mockClient.send).not.toHaveBeenCalled();
+    });
+
+    test("quiet updateOp and update handle unchanged StringSetField without sending empty UpdateExpression", async () => {
+      const id = ulid();
+      const storedRow = {
+        _pk: `udoc#${id}`,
+        _sk: "udoc",
+        docId: id,
+        title: "Tagged",
+        tags: ["a", "b"],
+      };
+
+      // Case 1: transact() with quiet unchanged StringSetField + condition -> emits ConditionCheck
+      const txCommands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        txCommands.push(cmd);
+        if (cmd.constructor.name === "GetCommand") {
+          return { Item: storedRow, ConsumedCapacity: { CapacityUnits: 0.5 } };
+        }
+        return { ConsumedCapacity: [{ TableName: "mock-table", CapacityUnits: 2 }] };
+      });
+
+      await transact([
+        UnitDoc.updateOp(
+          id,
+          { tags: new Set(["a", "b"]) },
+          { condition: { title: "Tagged" }, quiet: true },
+        ),
+        UnitPerm.createOp({ docId: id, userId: "u1", role: "viewer" }),
+      ]);
+
+      const txCmd = txCommands.find(
+        (c) => c.constructor.name === "TransactWriteCommand",
+      );
+      expect(txCmd.input.TransactItems[0]).toHaveProperty("ConditionCheck");
+      expect(txCmd.input.TransactItems[0]).not.toHaveProperty("Update");
+      expect(
+        txCmd.input.TransactItems[0].ConditionCheck.ConditionExpression,
+      ).toContain("#__f1 = :__f1");
+      expect(
+        txCmd.input.TransactItems[0].ConditionCheck.ReturnValuesOnConditionCheckFailure,
+      ).toBe("ALL_OLD");
+
+      // Case 2: transact() with quiet unchanged StringSetField and no condition -> ConditionCheck with attribute_exists
+      const txCommands2 = [];
+      attachMockClient(MODELS, async (cmd) => {
+        txCommands2.push(cmd);
+        if (cmd.constructor.name === "GetCommand") {
+          return { Item: storedRow, ConsumedCapacity: { CapacityUnits: 0.5 } };
+        }
+        return { ConsumedCapacity: [{ TableName: "mock-table", CapacityUnits: 2 }] };
+      });
+
+      await transact([
+        UnitDoc.updateOp(id, { tags: new Set(["a", "b"]) }, { quiet: true }),
+      ]);
+      const txCmd2 = txCommands2.find(
+        (c) => c.constructor.name === "TransactWriteCommand",
+      );
+      expect(txCmd2.input.TransactItems[0]).toHaveProperty("ConditionCheck");
+      expect(
+        txCmd2.input.TransactItems[0].ConditionCheck.ConditionExpression,
+      ).toBe("attribute_exists(#__existsPk)");
+
+      // Case 3: single-item update() with quiet unchanged StringSetField and no condition -> no empty UpdateCommand
+      const singleCommands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        singleCommands.push(cmd);
+        if (cmd.constructor.name === "GetCommand") {
+          return { Item: storedRow, ConsumedCapacity: { CapacityUnits: 0.5 } };
+        }
+        return { ConsumedCapacity: { CapacityUnits: 1 } };
+      });
+
+      const res = await UnitDoc.update(
+        id,
+        { tags: new Set(["a", "b"]) },
+        { quiet: true },
+      );
+      expect(res.docId).toBe(id);
+      expect(singleCommands.map((c) => c.constructor.name)).toEqual([
+        "GetCommand",
+      ]);
+
+      // Case 4: single-item update() with quiet unchanged StringSetField + failing condition -> ConditionalError
+      const condCommands = [];
+      attachMockClient(MODELS, async (cmd) => {
+        condCommands.push(cmd);
+        if (cmd.constructor.name === "GetCommand") {
+          return { Item: storedRow, ConsumedCapacity: { CapacityUnits: 0.5 } };
+        }
+        throw makeCancelError([{ Code: "ConditionalCheckFailed" }]);
+      });
+
+      await expect(
+        UnitDoc.update(
+          id,
+          { tags: new Set(["a", "b"]) },
+          { condition: { title: "Other" }, quiet: true },
+        ),
+      ).rejects.toThrow(ConditionalError);
+      expect(condCommands.map((c) => c.constructor.name)).toEqual([
+        "GetCommand",
+        "TransactWriteCommand",
+      ]);
     });
   });
 });

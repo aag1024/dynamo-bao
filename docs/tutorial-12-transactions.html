@@ -98,14 +98,30 @@ try {
 );
 </code></pre>
 <h3 id="model.updateop(primaryid%2C-changes%2C-options%3F)"><code>Model.updateOp(primaryId, changes, options?)</code></h3>
-<p>Updates an existing item. Accepts the same <code>options</code> as <code>Model.update()</code> (<code>condition</code>, <code>forceReindex</code>) and supports atomic <code>CounterField</code> deltas (<code>&quot;+1&quot;</code>, <code>&quot;-1&quot;</code>), <code>StringSetField</code> diffs, GSI updates, unique-constraint swaps, <code>VersionField</code> regeneration, and <code>ModifiedDateField</code> timestamps.</p>
+<p>Updates an existing item. Accepts the same <code>options</code> as <code>Model.update()</code> (<code>condition</code>, <code>forceReindex</code>, <code>quiet</code>) and supports atomic <code>CounterField</code> deltas (<code>&quot;+1&quot;</code>, <code>&quot;-1&quot;</code>), <code>StringSetField</code> diffs, GSI updates, unique-constraint swaps, <code>VersionField</code> regeneration, and <code>ModifiedDateField</code> timestamps.</p>
 <pre class="prettyprint source lang-javascript"><code>Document.updateOp(
   docId,
   { directShareCount: &quot;+1&quot; },
-  { condition: { directShareCount: { $lt: 1000 } } },
+  {
+    condition: {
+      $or: [
+        { directShareCount: { $exists: false } },
+        { directShareCount: { $lt: 1000 } },
+      ],
+    },
+    quiet: true,
+  },
 );
 </code></pre>
 <p>When an update skips a pre-read, DynamoBao automatically adds an <code>attribute_exists</code> guard so a missing row cancels the transaction instead of upserting a partial item.</p>
+<h4 id="quiet-updates-(quiet%3A-true)">Quiet updates (<code>quiet: true</code>)</h4>
+<p>Pass <code>quiet: true</code> on <code>Model.updateOp()</code> or single-item <code>Model.update()</code> when updating bookkeeping attributes (such as counters or flags) without treating the parent record itself as modified:</p>
+<ul>
+<li><strong>Writes only the named attributes</strong>: skips <code>updateBeforeSave</code> field stamps (<code>ModifiedDateField</code>, <code>VersionField</code>, etc.) and <code>_iter_*</code> rewrites, keeping the <code>UpdateExpression</code> minimal and avoiding GSI pre-reads triggered by <code>modifiedAt</code>.</li>
+<li><strong>Skips hooks</strong>: does not run <code>beforeSave</code> or <code>afterSave</code> (and does not perform an <code>afterSave</code> read-back) for that op. Other ops in the same transaction still run their hooks as usual.</li>
+<li><strong>Preserves safety guards and cache invalidation</strong>: <code>condition</code>, the <code>attribute_exists</code> guard on missing items, and request batch context cache eviction all behave identically to normal updates.</li>
+<li><strong>Plain writable attributes only</strong>: throws <code>ValidationError</code> before sending if any named field is a primary key, index key, unique-constraint field, search-text source, server-generated (<code>VersionField</code>), immutable (<code>CreateDateField</code>), unknown, empty, or combined with <code>forceReindex: true</code>. Also refused on <code>create</code>, <code>createOp</code>, and <code>save</code>.</li>
+</ul>
 <h3 id="model.deleteop(primaryid%2C-options%3F)"><code>Model.deleteOp(primaryId, options?)</code></h3>
 <p>Deletes an existing item (and any unique-constraint items it owns). Accepts the same <code>options</code> as <code>Model.delete()</code> (<code>condition</code>).</p>
 <pre class="prettyprint source lang-javascript"><code>DocumentPermission.deleteOp(

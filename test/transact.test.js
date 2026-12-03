@@ -23,9 +23,12 @@ const {
 const {
   TransactionCanceledError,
   ConfigurationError,
+  ConditionalError,
+  ItemNotFoundError,
 } = require("../src/exceptions");
 const { pluginManager } = require("../src/plugin-manager");
 const { fresh } = require("../src/remote");
+const { UpdateCommand } = require("../src/dynamodb-client");
 const {
   cleanupTestDataByIteration,
   verifyCleanup,
@@ -662,5 +665,286 @@ describe("transact() integration tests", () => {
     );
 
     await expect(transact([opA, opB])).rejects.toThrow(ConfigurationError);
+  });
+
+  test("quiet updateOp + createOp commits atomically without changing modifiedAt/version or firing parent hooks", async () => {
+    await runWithBatchContext(async () => {
+      const doc = await TxDocument.create({
+        title: "Quiet Parent",
+        directShareCount: 0,
+      });
+      const originalModifiedAt = doc.modifiedAt.getTime();
+      const originalVersion = doc.version;
+
+      // Ensure wall-clock advances so any modifiedAt stamp would be distinguishable
+      await new Promise((r) => setTimeout(r, 25));
+
+      const hookLog = [];
+      TxDocument.registerPlugin({
+        async beforeSave() {
+          hookLog.push("doc:beforeSave");
+        },
+        async afterSave() {
+          hookLog.push("doc:afterSave");
+        },
+      });
+      TxPermission.registerPlugin({
+        async beforeSave() {
+          hookLog.push("perm:beforeSave");
+        },
+        async afterSave() {
+          hookLog.push("perm:afterSave");
+        },
+      });
+
+      // Prime loader cache to verify cache eviction still happens for quiet updateOp
+      const cached = await TxDocument.find(doc.docId);
+      expect(cached.directShareCount).toBe(0);
+
+      await transact([
+        TxDocument.updateOp(
+          doc.docId,
+          { directShareCount: "+1" },
+          {
+            condition: {
+              $or: [
+                { directShareCount: { $exists: false } },
+                { directShareCount: { $lt: 2 } },
+              ],
+            },
+            quiet: true,
+          },
+        ),
+        TxPermission.createOp({
+          docId: doc.docId,
+          userId: "user-1",
+          role: "editor",
+        }),
+      ]);
+
+      expect(hookLog).toEqual(["perm:beforeSave", "perm:afterSave"]);
+
+      // Cached find() must see updated count (eviction worked) with unchanged modifiedAt & version
+      const after = await TxDocument.find(doc.docId);
+      expect(after.directShareCount).toBe(1);
+      expect(after.modifiedAt.getTime()).toBe(originalModifiedAt);
+      expect(after.version).toBe(originalVersion);
+
+      const perm = await TxPermission.find(
+        { docId: doc.docId, userId: "user-1" },
+        { batchDelay: 0, bypassCache: true },
+      );
+      expect(perm.exists()).toBe(true);
+
+      // Second share succeeds (count 1 -> 2), still quiet
+      await transact([
+        TxDocument.updateOp(
+          doc.docId,
+          { directShareCount: "+1" },
+          {
+            condition: {
+              $or: [
+                { directShareCount: { $exists: false } },
+                { directShareCount: { $lt: 2 } },
+              ],
+            },
+            quiet: true,
+          },
+        ),
+        TxPermission.createOp({
+          docId: doc.docId,
+          userId: "user-2",
+          role: "viewer",
+        }),
+      ]);
+
+      // Third share cancels at limit 2 with ConditionalCheckFailed (not itemNotFound)
+      hookLog.length = 0;
+      let limitErr;
+      try {
+        await transact([
+          TxDocument.updateOp(
+            doc.docId,
+            { directShareCount: "+1" },
+            {
+              condition: {
+                $or: [
+                  { directShareCount: { $exists: false } },
+                  { directShareCount: { $lt: 2 } },
+                ],
+              },
+              quiet: true,
+            },
+          ),
+          TxPermission.createOp({
+            docId: doc.docId,
+            userId: "user-3",
+            role: "viewer",
+          }),
+        ]);
+      } catch (e) {
+        limitErr = e;
+      }
+
+      expect(limitErr).toBeInstanceOf(TransactionCanceledError);
+      expect(limitErr.opIndex).toBe(0);
+      expect(limitErr.code).toBe("ConditionalCheckFailed");
+      expect(limitErr.failures[0].itemNotFound).toBe(false);
+      expect(limitErr.item.directShareCount).toBe(2);
+      expect(hookLog).toEqual(["perm:beforeSave"]); // no afterSave on cancel
+
+      const blockedPerm = await TxPermission.find(
+        { docId: doc.docId, userId: "user-3" },
+        { batchDelay: 0, bypassCache: true },
+      );
+      expect(blockedPerm.exists()).toBe(false);
+
+      // Missing parent cancels with itemNotFound: true
+      let missingErr;
+      try {
+        await transact([
+          TxDocument.updateOp(
+            ulid(),
+            { directShareCount: "+1" },
+            {
+              condition: {
+                $or: [
+                  { directShareCount: { $exists: false } },
+                  { directShareCount: { $lt: 2 } },
+                ],
+              },
+              quiet: true,
+            },
+          ),
+          TxPermission.createOp({
+            docId: "missing-doc",
+            userId: "user-4",
+            role: "viewer",
+          }),
+        ]);
+      } catch (e) {
+        missingErr = e;
+      }
+
+      expect(missingErr).toBeInstanceOf(TransactionCanceledError);
+      expect(missingErr.opIndex).toBe(0);
+      expect(missingErr.failures[0].itemNotFound).toBe(true);
+    });
+  });
+
+  test("quiet +1 succeeds on a row where the counter attribute does not yet exist", async () => {
+    await runWithBatchContext(async () => {
+      const doc = await TxDocument.create({ title: "Legacy Row" });
+      // Remove directShareCount directly in DynamoDB to simulate a row created
+      // before the counter field existed on the model.
+      await TxDocument.documentClient.send(
+        new UpdateCommand({
+          TableName: TxDocument.table,
+          Key: { _pk: doc._dyData._pk, _sk: doc._dyData._sk },
+          UpdateExpression: "REMOVE directShareCount",
+        }),
+      );
+      const originalModifiedAt = doc.modifiedAt.getTime();
+      await new Promise((r) => setTimeout(r, 25));
+
+      await transact([
+        TxDocument.updateOp(
+          doc.docId,
+          { directShareCount: "+1" },
+          {
+            condition: {
+              $or: [
+                { directShareCount: { $exists: false } },
+                { directShareCount: { $lt: 10 } },
+              ],
+            },
+            quiet: true,
+          },
+        ),
+        TxPermission.createOp({
+          docId: doc.docId,
+          userId: "user-legacy",
+          role: "viewer",
+        }),
+      ]);
+
+      const updated = await TxDocument.find(doc.docId, {
+        batchDelay: 0,
+        bypassCache: true,
+      });
+      expect(updated.directShareCount).toBe(1);
+      expect(updated.modifiedAt.getTime()).toBe(originalModifiedAt);
+    });
+  });
+
+  test("single-item Model.update(..., { quiet: true }) skips stamps/hooks and honours conditions & existence", async () => {
+    await runWithBatchContext(async () => {
+      const doc = await TxDocument.create({
+        title: "Single Quiet",
+        directShareCount: 0,
+      });
+      const originalModifiedAt = doc.modifiedAt.getTime();
+      const originalVersion = doc.version;
+      await new Promise((r) => setTimeout(r, 25));
+
+      const hookLog = [];
+      TxDocument.registerPlugin({
+        async beforeSave() {
+          hookLog.push("beforeSave");
+        },
+        async afterSave() {
+          hookLog.push("afterSave");
+        },
+      });
+
+      const updated = await TxDocument.update(
+        doc.docId,
+        { directShareCount: "+1" },
+        {
+          condition: {
+            $or: [
+              { directShareCount: { $exists: false } },
+              { directShareCount: { $lt: 1 } },
+            ],
+          },
+          quiet: true,
+        },
+      );
+
+      expect(updated.directShareCount).toBe(1);
+      expect(updated.modifiedAt.getTime()).toBe(originalModifiedAt);
+      expect(updated.version).toBe(originalVersion);
+      expect(hookLog).toEqual([]);
+
+      // Subsequent cached find() reflects the updated value
+      const cached = await TxDocument.find(doc.docId);
+      expect(cached.directShareCount).toBe(1);
+
+      // Condition fails at limit -> ConditionalError
+      await expect(
+        TxDocument.update(
+          doc.docId,
+          { directShareCount: "+1" },
+          { condition: { directShareCount: { $lt: 1 } }, quiet: true },
+        ),
+      ).rejects.toThrow(ConditionalError);
+
+      // Missing row -> ItemNotFoundError
+      await expect(
+        TxDocument.update(
+          ulid(),
+          { directShareCount: "+1" },
+          {
+            condition: {
+              $or: [
+                { directShareCount: { $exists: false } },
+                { directShareCount: { $lt: 1 } },
+              ],
+            },
+            quiet: true,
+          },
+        ),
+      ).rejects.toThrow(ItemNotFoundError);
+    });
   });
 });

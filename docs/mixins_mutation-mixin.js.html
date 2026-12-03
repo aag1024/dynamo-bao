@@ -119,6 +119,11 @@ const MutationMethods = {
    * @returns {Promise&lt;Object>} Returns a promise that resolves to the created item.
    */
   async create(jsUpdates, options = {}) {
+    if (options.quiet) {
+      throw new ValidationError(
+        "quiet: true is only supported on update and updateOp",
+      );
+    }
     const createOptions = {
       isNew: true,
       ...options,
@@ -156,33 +161,47 @@ const MutationMethods = {
    *   - Existence check: { fieldName: { $exists: true|false } }
    *   - Logical operators: $and, $or, $not
    * @param {boolean} [options.forceReindex=false] - When true, repopulates all index attributes even if the source fields are unchanged.
+   * @param {boolean} [options.quiet=false] - When true, writes only the named plain attributes: skips `beforeSave`/`afterSave` hooks, `updateBeforeSave` field stamps (`ModifiedDateField`, `VersionField`, ...), and `_iter_*` rewrites. Refused for primary key, index key, unique-constraint, search-text source, server-generated, or immutable fields.
    * @returns {Promise&lt;Object>} Returns a promise that resolves to the updated item.
    * @throws {Error} "Item not found" if the item doesn't exist
    * @throws {Error} "Condition check failed" if the condition isn't satisfied
    */
   async update(primaryId, jsUpdates, options = {}) {
+    if (options.quiet) {
+      if (options.isNew) {
+        throw new ValidationError(
+          "quiet: true is only supported on update and updateOp",
+        );
+      }
+      this._assertQuietUpdateAllowed(jsUpdates, options);
+    }
+
     const updateOptions = {
       isNew: false,
       ...options,
     };
 
-    await pluginManager.executeHooks(
-      this.name,
-      "beforeSave",
-      jsUpdates,
-      updateOptions,
-    );
+    if (!updateOptions.quiet) {
+      await pluginManager.executeHooks(
+        this.name,
+        "beforeSave",
+        jsUpdates,
+        updateOptions,
+      );
+    }
 
     const result = await this._saveItem(primaryId, jsUpdates, updateOptions);
 
     logger.debug("update() - result", result);
 
-    await pluginManager.executeHooks(
-      this.name,
-      "afterSave",
-      result,
-      updateOptions,
-    );
+    if (!updateOptions.quiet) {
+      await pluginManager.executeHooks(
+        this.name,
+        "afterSave",
+        result,
+        updateOptions,
+      );
+    }
 
     return result;
   },
@@ -636,6 +655,11 @@ const MutationMethods = {
     if (!jsUpdates || typeof jsUpdates !== "object" || Array.isArray(jsUpdates)) {
       throw new ValidationError("createOp() requires a data object");
     }
+    if (options.quiet) {
+      throw new ValidationError(
+        "quiet: true is only supported on update and updateOp",
+      );
+    }
     const tenantId = this.manager.getTenantId();
     const model = this;
     const table = this.table;
@@ -705,6 +729,9 @@ const MutationMethods = {
     if (!jsUpdates || typeof jsUpdates !== "object" || Array.isArray(jsUpdates)) {
       throw new ValidationError("updateOp() requires an updates object");
     }
+    if (options.quiet) {
+      this._assertQuietUpdateAllowed(jsUpdates, options);
+    }
     const tenantId = this.manager.getTenantId();
     const model = this;
     const table = this.table;
@@ -722,24 +749,39 @@ const MutationMethods = {
       async _prepare() {
         const hookOptions = { isNew: false, ...opOptions };
         const working = { ...updatesCopy };
-        await pluginManager.executeHooks(
-          model.name,
-          "beforeSave",
-          working,
-          hookOptions,
-        );
+        if (!opOptions.quiet) {
+          await pluginManager.executeHooks(
+            model.name,
+            "beforeSave",
+            working,
+            hookOptions,
+          );
+        }
         const prepared = await model._prepareSave(
           primaryId,
           working,
           hookOptions,
         );
+        const mainTransactItem = prepared.updateParams.UpdateExpression
+          ? withReturnValuesOnFailure({ Update: prepared.updateParams })
+          : {
+              ConditionCheck: model._updateParamsToConditionCheck(
+                prepared.updateParams,
+              ),
+            };
         const transactItems = [
           ...prepared.uniqueTransactItems.map(withReturnValuesOnFailure),
-          withReturnValuesOnFailure({ Update: prepared.updateParams }),
+          mainTransactItem,
         ];
         const itemMeta = [
           ...prepared.uniqueItemMeta,
-          { role: "main", hasExistsGuard: prepared.existsGuard },
+          {
+            role: "main",
+            hasExistsGuard:
+              prepared.existsGuard ||
+              (!prepared.updateParams.UpdateExpression &amp;&amp;
+                !prepared.updateParams.ConditionExpression),
+          },
         ];
         const localResult =
           prepared.currentItem &amp;&amp; !prepared.hasAtomicOps
@@ -760,6 +802,7 @@ const MutationMethods = {
           localResult,
           hookOptions,
           hasAtomicOps: prepared.hasAtomicOps,
+          quiet: Boolean(opOptions.quiet),
         };
       },
     };
@@ -908,6 +951,41 @@ const MutationMethods = {
     };
   },
 
+  /**
+   * Convert an updateParams with an empty UpdateExpression (e.g. a quiet
+   * update on an unchanged StringSetField) into a ConditionCheck that enforces
+   * the caller's condition and/or item existence without writing attributes.
+   * @private
+   */
+  _updateParamsToConditionCheck(updateParams) {
+    const checkParams = {
+      TableName: updateParams.TableName,
+      Key: updateParams.Key,
+    };
+    if (updateParams.ConditionExpression) {
+      checkParams.ConditionExpression = updateParams.ConditionExpression;
+    }
+    if (updateParams.ExpressionAttributeNames) {
+      checkParams.ExpressionAttributeNames = {
+        ...updateParams.ExpressionAttributeNames,
+      };
+    }
+    if (updateParams.ExpressionAttributeValues) {
+      checkParams.ExpressionAttributeValues = {
+        ...updateParams.ExpressionAttributeValues,
+      };
+    }
+    if (!checkParams.ConditionExpression) {
+      this._addExistsGuard(checkParams);
+    } else {
+      checkParams.ReturnValuesOnConditionCheckFailure = "ALL_OLD";
+    }
+    return checkParams;
+  },
+
+  /**
+   * @private
+   */
   _buildLocalSavedItem(isNew, currentItem, dyKey, dyUpdatesToSave) {
     const base = isNew
       ? {}
@@ -926,8 +1004,119 @@ const MutationMethods = {
     return this._createFromDyItem(storedItem);
   },
 
+  /**
+   * Validate that a `quiet: true` update touches only plain writable
+   * attributes — refusing primary keys, index keys, unique-constraint fields,
+   * search-text source fields, server-generated/immutable fields, unknown
+   * fields, empty updates, and `forceReindex`.
+   * @private
+   */
+  _assertQuietUpdateAllowed(jsUpdates, options = {}) {
+    if (options.forceReindex) {
+      throw new ValidationError(
+        "quiet: true cannot be combined with forceReindex: true",
+      );
+    }
+
+    if (!jsUpdates || typeof jsUpdates !== "object" || Array.isArray(jsUpdates)) {
+      throw new ValidationError("quiet: true requires an updates object");
+    }
+
+    const fieldNames = Object.keys(jsUpdates).filter(
+      (k) => jsUpdates[k] !== undefined,
+    );
+    if (fieldNames.length === 0) {
+      throw new ValidationError(
+        "quiet: true requires at least one named field to update",
+      );
+    }
+
+    const pkFields = new Set(
+      [this.primaryKey?.pk, this.primaryKey?.sk].filter(
+        (f) => f &amp;&amp; f !== "modelPrefix",
+      ),
+    );
+    const indexFields = new Set();
+    for (const index of Object.values(this.indexes || {})) {
+      if (index.indexId === undefined) continue;
+      if (index.pk &amp;&amp; index.pk !== "modelPrefix") indexFields.add(index.pk);
+      if (index.sk &amp;&amp; index.sk !== "modelPrefix") indexFields.add(index.sk);
+    }
+    const uniqueFields = new Set(
+      Object.values(this.uniqueConstraints || {}).map((c) => c.field),
+    );
+    const searchFields = new Set(
+      this.searchable &amp;&amp; this.searchConfig?.fields
+        ? this.searchConfig.fields
+        : [],
+    );
+
+    for (const fieldName of fieldNames) {
+      if (!Object.prototype.hasOwnProperty.call(this.fields, fieldName)) {
+        throw new ValidationError(
+          `Unknown field "${fieldName}" on ${this.name} cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+      const field = this.fields[fieldName];
+      if (pkFields.has(fieldName)) {
+        throw new ValidationError(
+          `Primary key field "${fieldName}" cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+      if (indexFields.has(fieldName)) {
+        throw new ValidationError(
+          `Index key field "${fieldName}" cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+      if (uniqueFields.has(fieldName)) {
+        throw new ValidationError(
+          `Unique constraint field "${fieldName}" cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+      if (searchFields.has(fieldName)) {
+        throw new ValidationError(
+          `Search-text source field "${fieldName}" cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+      if (field.serverGenerated) {
+        throw new ValidationError(
+          `Server-generated field "${fieldName}" cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+      if (field.immutable) {
+        throw new ValidationError(
+          `Immutable field "${fieldName}" cannot be updated with quiet: true`,
+          fieldName,
+        );
+      }
+    }
+  },
+
+  /**
+   * @private
+   */
   async _prepareSave(primaryId, jsUpdates, options = {}) {
-    const { isNew = false, instanceObj = null, forceReindex = false } = options;
+    const {
+      isNew = false,
+      instanceObj = null,
+      forceReindex = false,
+      quiet = false,
+    } = options;
+
+    if (quiet) {
+      if (isNew) {
+        throw new ValidationError(
+          "quiet: true is only supported on update and updateOp",
+        );
+      }
+      this._assertQuietUpdateAllowed(jsUpdates, options);
+    }
 
     // The id is used as a string below (iteration keys, the relatedId on
     // unique constraint rows), so accept an object id by normalizing it.
@@ -971,7 +1160,7 @@ const MutationMethods = {
         const dyValue = field.toDy(jsUpdates[key]);
         dyUpdatesToSave[key] = dyValue;
         indexComputationData[key] = dyValue;
-      } else {
+      } else if (!quiet) {
         if (typeof field.updateBeforeSave === "function") {
           const newValue = field.updateBeforeSave(jsUpdates[key]);
           if (newValue !== jsUpdates[key]) {
@@ -1174,35 +1363,41 @@ const MutationMethods = {
       }
     }
 
-    // Add GSI keys
-    const indexSourceData = Object.keys(indexComputationData).length
-      ? indexComputationData
-      : dyUpdatesToSave;
+    // Add GSI keys, iteration keys, and _searchText (skipped on quiet updates,
+    // which are validated to touch only plain non-indexed, non-searchable fields).
+    if (!quiet) {
+      const indexSourceData = Object.keys(indexComputationData).length
+        ? indexComputationData
+        : dyUpdatesToSave;
 
-    const indexKeys = this._getIndexKeys(indexSourceData, {
-      isUpdate: !isNew,
-    });
-    logger.debug("indexKeys", indexKeys);
-    Object.assign(dyUpdatesToSave, indexKeys);
-
-    // Add iteration keys if model is iterable
-    if (this.iterable) {
-      const iterationKeys = this._getIterationKeys(primaryId, dyUpdatesToSave);
-      Object.assign(dyUpdatesToSave, iterationKeys);
-    }
-
-    // Compute _searchText if the model is searchable. Returns undefined to
-    // skip the write entirely, null to REMOVE, or a string to SET.
-    if (this.searchable &amp;&amp; this.searchConfig) {
-      const searchTextValue = computeSearchTextUpdate({
-        searchConfig: this.searchConfig,
-        dyUpdatesToSave,
-        currentItem,
-        isNew,
-        forceReindex,
+      const indexKeys = this._getIndexKeys(indexSourceData, {
+        isUpdate: !isNew,
       });
-      if (searchTextValue !== undefined) {
-        dyUpdatesToSave[SEARCH_TEXT_FIELD] = searchTextValue;
+      logger.debug("indexKeys", indexKeys);
+      Object.assign(dyUpdatesToSave, indexKeys);
+
+      // Add iteration keys if model is iterable
+      if (this.iterable) {
+        const iterationKeys = this._getIterationKeys(
+          primaryId,
+          dyUpdatesToSave,
+        );
+        Object.assign(dyUpdatesToSave, iterationKeys);
+      }
+
+      // Compute _searchText if the model is searchable. Returns undefined to
+      // skip the write entirely, null to REMOVE, or a string to SET.
+      if (this.searchable &amp;&amp; this.searchConfig) {
+        const searchTextValue = computeSearchTextUpdate({
+          searchConfig: this.searchConfig,
+          dyUpdatesToSave,
+          currentItem,
+          isNew,
+          forceReindex,
+        });
+        if (searchTextValue !== undefined) {
+          dyUpdatesToSave[SEARCH_TEXT_FIELD] = searchTextValue;
+        }
       }
     }
 
@@ -1381,6 +1576,32 @@ const MutationMethods = {
 
     try {
       let response;
+
+      if (!updateParams.UpdateExpression) {
+        // A quiet update whose diff produced no write expression (for example,
+        // an unchanged StringSetField). Evaluate any caller condition via
+        // ConditionCheck without mutating the item.
+        if (updateParams.ConditionExpression) {
+          const checkParams = this._updateParamsToConditionCheck(updateParams);
+          const clientRequestToken = ulid();
+          const checkResp = await retryOperation(() =>
+            this.documentClient.send(
+              new TransactWriteCommand({
+                TransactItems: [{ ConditionCheck: checkParams }],
+                ClientRequestToken: clientRequestToken,
+                ReturnConsumedCapacity: "TOTAL",
+              }),
+            ),
+          );
+          currentItem._addConsumedCapacity(
+            checkResp.ConsumedCapacity,
+            "write",
+            false,
+          );
+        }
+        this._primeLoaderContext(primaryId, currentItem);
+        return currentItem;
+      }
 
       if (hasUniqueConstraintChanges) {
         // Use transaction if we have unique constraint changes

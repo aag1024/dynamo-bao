@@ -375,7 +375,10 @@ async function transact(ops, options = {}) {
       results.push(prepared.localResult);
     } else if (prepared.type === "update") {
       let result = prepared.localResult;
-      if (pluginManager.hasHook(prepared.model.name, "afterSave")) {
+      if (
+        !prepared.quiet &amp;&amp;
+        pluginManager.hasHook(prepared.model.name, "afterSave")
+      ) {
         if (!result) {
           result = await runInCapturedTenant(prepared.tenantId, () =>
             prepared.model.find(prepared.primaryId, {

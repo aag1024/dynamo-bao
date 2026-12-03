@@ -57,17 +57,34 @@ User.createOp(
 
 ### `Model.updateOp(primaryId, changes, options?)`
 
-Updates an existing item. Accepts the same `options` as `Model.update()` (`condition`, `forceReindex`) and supports atomic `CounterField` deltas (`"+1"`, `"-1"`), `StringSetField` diffs, GSI updates, unique-constraint swaps, `VersionField` regeneration, and `ModifiedDateField` timestamps.
+Updates an existing item. Accepts the same `options` as `Model.update()` (`condition`, `forceReindex`, `quiet`) and supports atomic `CounterField` deltas (`"+1"`, `"-1"`), `StringSetField` diffs, GSI updates, unique-constraint swaps, `VersionField` regeneration, and `ModifiedDateField` timestamps.
 
 ```javascript
 Document.updateOp(
   docId,
   { directShareCount: "+1" },
-  { condition: { directShareCount: { $lt: 1000 } } },
+  {
+    condition: {
+      $or: [
+        { directShareCount: { $exists: false } },
+        { directShareCount: { $lt: 1000 } },
+      ],
+    },
+    quiet: true,
+  },
 );
 ```
 
 When an update skips a pre-read, DynamoBao automatically adds an `attribute_exists` guard so a missing row cancels the transaction instead of upserting a partial item.
+
+#### Quiet updates (`quiet: true`)
+
+Pass `quiet: true` on `Model.updateOp()` or single-item `Model.update()` when updating bookkeeping attributes (such as counters or flags) without treating the parent record itself as modified:
+
+- **Writes only the named attributes**: skips `updateBeforeSave` field stamps (`ModifiedDateField`, `VersionField`, etc.) and `_iter_*` rewrites, keeping the `UpdateExpression` minimal and avoiding GSI pre-reads triggered by `modifiedAt`.
+- **Skips hooks**: does not run `beforeSave` or `afterSave` (and does not perform an `afterSave` read-back) for that op. Other ops in the same transaction still run their hooks as usual.
+- **Preserves safety guards and cache invalidation**: `condition`, the `attribute_exists` guard on missing items, and request batch context cache eviction all behave identically to normal updates.
+- **Plain writable attributes only**: throws `ValidationError` before sending if any named field is a primary key, index key, unique-constraint field, search-text source, server-generated (`VersionField`), immutable (`CreateDateField`), unknown, empty, or combined with `forceReindex: true`. Also refused on `create`, `createOp`, and `save`.
 
 ### `Model.deleteOp(primaryId, options?)`
 

@@ -9,6 +9,52 @@ Each version heading links to the tag that was published to npm. Entries before
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-03
+
+Semver minor (0.11.0). Adds multi-model atomic transactions via
+`transact([...ops])` and model op builders; nothing existing changes behavior.
+
+**Key format: no key code changed.** Primary keys, GSI keys, unique
+constraint keys, iteration keys, `_searchText`, and tenant prefixes are built
+identically to 0.10.0.
+
+### Added
+
+- **`transact(ops, options?)`** exported from the root `dynamo-bao` entry point
+  for committing writes across multiple models atomically in a single DynamoDB
+  `TransactWriteItems` call.
+  - Enforces single-tenant transactions (refusing mixed ambient tenants or
+    mixed app/admin tenant-bound models), matching `documentClient` instances,
+    DynamoDB's 100-item flattened limit (counting unique-constraint items), and
+    distinct flattened `(TableName, _pk, _sk)` keys before sending.
+  - Reuses a single `ClientRequestToken` (caller-supplied or generated ULID)
+    and frozen `TransactItems` payload across network retries and jittered
+    backoff retries on pure `TransactionConflict` cancellations (default
+    `maxAttempts: 3`, `baseDelayMs: 25`). Condition check failures and mixed
+    conflict/condition cancellations are not retried.
+  - Accumulates write capacity into `getBatchContextCapacity().write`,
+    invalidates request batch context loader cache entries for mutated items
+    (including clearing cached `ObjectNotFound` misses on `createOp` and
+    propagating out of `fresh()`), and fires `afterSave` / `afterDelete` hooks
+    once per op in order only after commit (avoiding read-back on blind/atomic
+    updates unless an `afterSave` hook is registered).
+- **Model op builders**: `Model.createOp(data, options?)`,
+  `Model.updateOp(id, changes, options?)`, `Model.deleteOp(id, options?)`, and
+  `Model.conditionCheckOp(id, condition)`. Each snapshots the active tenant
+  context at construction time (failing closed when tenancy is enabled without
+  a tenant) and shares write preparation with single-item `create()`,
+  `update()`, and `delete()`.
+- **`Model.create(data, options?)`** now accepts optional `{ condition }` for
+  symmetry with `createOp`.
+- **`TransactionCanceledError`** (exported on `exceptions`), mapping DynamoDB's
+  flat `CancellationReasons` back to logical `opIndex` with `code`/`reason`,
+  `failures` (including `role`, `constraintField`, and `itemNotFound`), and the
+  unmarshalled `ReturnValuesOnConditionCheckFailure` `item`.
+- **Bundled DynamoDB client** (`src/dynamodb-client.js`): added
+  `ConditionCheck` marshalling in `TransactWriteCommand` and unmarshalling of
+  `CancellationReasons[i].Item` on `TransactionCanceledException`.
+- **`tutorials/12-transactions.md`** and README documentation.
+
 ## [0.10.0] - 2026-11-07
 
 Semver minor (0.10.0). Adds the `dynamo-bao/remote` entry point; nothing
@@ -653,7 +699,8 @@ Initial release: single-table models with fields, GSIs, unique constraints,
 related fields, counters, TTL, filters, pagination, batch loading, hooks,
 YAML codegen and a table creation tool.
 
-[Unreleased]: https://github.com/aag1024/dynamo-bao/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/aag1024/dynamo-bao/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/aag1024/dynamo-bao/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/aag1024/dynamo-bao/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/aag1024/dynamo-bao/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/aag1024/dynamo-bao/compare/v0.8.1...v0.8.2

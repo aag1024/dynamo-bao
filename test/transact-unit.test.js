@@ -823,5 +823,30 @@ describe("transact() unit tests", () => {
       const items = mockClient.send.mock.calls[0][0].input.TransactItems;
       expect(items[0].Update.Key._pk).toBe(`udoc#${id}`);
     });
+
+    test("ops built without a tenant do not leak into a batch-context tenant or resolver", async () => {
+      const id1 = ulid();
+      const id2 = ulid();
+      const op1 = UnitDoc.updateOp(id1, { directShareCount: "+1" });
+      const op2 = UnitDoc.updateOp(id2, { directShareCount: "+1" });
+
+      // Case 1: executed inside runWithBatchContext after setCurrentTenant('other')
+      await runWithBatchContext(async () => {
+        TenantContext.setCurrentTenant("other");
+        await transact([op1]);
+      });
+      const items1 = mockClient.send.mock.calls[0][0].input.TransactItems;
+      expect(items1[0].Update.Key._pk).toBe(`udoc#${id1}`);
+
+      // Case 2: executed while a tenant resolver is registered
+      TenantContext.addResolver(() => "resolver-tenant");
+      try {
+        await transact([op2]);
+      } finally {
+        TenantContext.clearResolvers();
+      }
+      const items2 = mockClient.send.mock.calls[1][0].input.TransactItems;
+      expect(items2[0].Update.Key._pk).toBe(`udoc#${id2}`);
+    });
   });
 });

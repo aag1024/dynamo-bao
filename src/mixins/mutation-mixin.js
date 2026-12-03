@@ -136,36 +136,7 @@ const MutationMethods = {
   },
 
   /**
-   *@memberof BaoModel
-   * @description
-   * Delete an existing item in the database.
-   * @param {string} primaryId - The primary ID of the item to delete.
-   * @param {Object} [options] - Additional options for the delete operation.
-   * @param {Object} [options.condition] - Condition that must be met for the delete to succeed.
-   *   The condition supports the same operators as filter expressions:
-   *   - Simple field comparisons: { fieldName: value } for exact matches
-   *   - Comparison operators: { fieldName: { $eq: value, $ne: value, $gt: value, $gte: value, $lt: value, $lte: value } }
-   *   - String operators: { fieldName: { $beginsWith: value, $contains: value } }
-   *   - Existence check: { fieldName: { $exists: true|false } }
-   *   - Logical operators: $and, $or, $not
-   * @example
-   * // Delete with simple condition
-   * await Model.delete(id, {
-   *   condition: { status: 'active' }
-   * });
-   *
-   * // Delete with complex condition
-   * await Model.delete(id, {
-   *   condition: {
-   *     $and: [
-   *       { status: { $exists: true } },
-   *       { age: { $gt: 21 } }
-   *     ]
-   *   }
-   * });
-   * @throws {Error} "Item not found" if the item doesn't exist
-   * @throws {Error} "Delete condition not met" if the condition isn't satisfied
-   * @returns {Promise<Object>} Returns a promise that resolves to the deleted item.
+   * @private
    */
   async _prepareDelete(primaryId, options = {}) {
     const canonicalId = this._canonicalPrimaryId(primaryId);
@@ -249,6 +220,38 @@ const MutationMethods = {
     };
   },
 
+  /**
+   *@memberof BaoModel
+   * @description
+   * Delete an existing item in the database.
+   * @param {string} primaryId - The primary ID of the item to delete.
+   * @param {Object} [options] - Additional options for the delete operation.
+   * @param {Object} [options.condition] - Condition that must be met for the delete to succeed.
+   *   The condition supports the same operators as filter expressions:
+   *   - Simple field comparisons: { fieldName: value } for exact matches
+   *   - Comparison operators: { fieldName: { $eq: value, $ne: value, $gt: value, $gte: value, $lt: value, $lte: value } }
+   *   - String operators: { fieldName: { $beginsWith: value, $contains: value } }
+   *   - Existence check: { fieldName: { $exists: true|false } }
+   *   - Logical operators: $and, $or, $not
+   * @example
+   * // Delete with simple condition
+   * await Model.delete(id, {
+   *   condition: { status: 'active' }
+   * });
+   *
+   * // Delete with complex condition
+   * await Model.delete(id, {
+   *   condition: {
+   *     $and: [
+   *       { status: { $exists: true } },
+   *       { age: { $gt: 21 } }
+   *     ]
+   *   }
+   * });
+   * @throws {Error} "Item not found" if the item doesn't exist
+   * @throws {Error} "Delete condition not met" if the condition isn't satisfied
+   * @returns {Promise<Object>} Returns a promise that resolves to the deleted item.
+   */
   async delete(primaryId, options = {}) {
     await pluginManager.executeHooks(
       this.name,

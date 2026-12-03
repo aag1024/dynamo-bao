@@ -18,10 +18,7 @@ const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_BASE_DELAY_MS = 25;
 
 function runInCapturedTenant(tenantId, fn) {
-  if (TenantContext.getCurrentTenant() !== tenantId) {
-    return TenantContext.runWithTenant(tenantId, fn);
-  }
-  return fn();
+  return TenantContext._runWithExactTenant(tenantId ?? null, fn);
 }
 
 function getTransactItemKey(item) {

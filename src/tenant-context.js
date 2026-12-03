@@ -70,6 +70,9 @@ class TenantContext {
    */
   static getCurrentTenant() {
     const store = this._asyncStorage.getStore();
+    if (store?.exact) {
+      return store.tenantId;
+    }
     if (store?.tenantId) {
       return store.tenantId;
     }
@@ -116,6 +119,19 @@ class TenantContext {
    */
   static runWithTenant(tenantId, callback) {
     return this._asyncStorage.run({ tenantId }, callback);
+  }
+
+  /**
+   * Run a callback pinned to an exact tenant value (including `null` for
+   * untenant-scoped operations), preventing fallback to a batch-context tenant,
+   * registered resolvers, or the process-wide fallback tenant.
+   * @private
+   */
+  static _runWithExactTenant(tenantId, callback) {
+    return this._asyncStorage.run(
+      { tenantId: tenantId ?? null, exact: true },
+      callback,
+    );
   }
 
   /**

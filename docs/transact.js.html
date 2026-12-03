@@ -225,6 +225,19 @@ async function transact(ops, options = {}) {
   }
 
   const documentClient = ops[0].documentClient;
+  if (!documentClient) {
+    throw new ConfigurationError(
+      `Model ${ops[0].model.name} has no documentClient configured; call initModels() before transact()`,
+    );
+  }
+  for (let i = 1; i &lt; ops.length; i++) {
+    if (ops[i].documentClient !== documentClient) {
+      throw new ConfigurationError(
+        `Cannot mix models using different DynamoDB clients in one transaction: ` +
+          `op 0 (${ops[0].model.name}) and op ${i} (${ops[i].model.name}) have different documentClient instances`,
+      );
+    }
+  }
 
   // Prepare all ops in parallel under their captured tenant context
   const preparedOps = await Promise.all(

@@ -824,6 +824,21 @@ describe("transact() unit tests", () => {
       expect(items[0].Update.Key._pk).toBe(`udoc#${id}`);
     });
 
+    test("refuses mixing models with different documentClient instances", async () => {
+      const id = ulid();
+      const otherClient = { send: jest.fn() };
+      UnitPerm.documentClient = otherClient;
+
+      await expect(
+        transact([
+          UnitDoc.updateOp(id, { directShareCount: "+1" }),
+          UnitPerm.createOp({ docId: id, userId: "u1", role: "viewer" }),
+        ]),
+      ).rejects.toThrow(ConfigurationError);
+      expect(mockClient.send).not.toHaveBeenCalled();
+      expect(otherClient.send).not.toHaveBeenCalled();
+    });
+
     test("ops built without a tenant do not leak into a batch-context tenant or resolver", async () => {
       const id1 = ulid();
       const id2 = ulid();

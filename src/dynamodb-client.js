@@ -599,9 +599,14 @@ function marshall(obj) {
   
   if (type === 'object') {
     const result = {};
-    for (const key in obj) {
-      if (obj.hasOwnProperty(key) && obj[key] !== undefined) {
-        result[key] = marshall(obj[key]);
+    for (const key of Object.keys(obj)) {
+      if (obj[key] !== undefined) {
+        Object.defineProperty(result, key, {
+          value: marshall(obj[key]),
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
       }
     }
     return { M: result };
@@ -632,8 +637,13 @@ function unmarshall(obj) {
     case 'L': return value.map(unmarshall);
     case 'M': {
       const result = {};
-      for (const key in value) {
-        result[key] = unmarshall(value[key]);
+      for (const key of Object.keys(value)) {
+        Object.defineProperty(result, key, {
+          value: unmarshall(value[key]),
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
       }
       return result;
     }

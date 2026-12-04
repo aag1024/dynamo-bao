@@ -86,6 +86,56 @@ Pass `quiet: true` on `Model.updateOp()` or single-item `Model.update()` when up
 - **Preserves safety guards and cache invalidation**: `condition`, the `attribute_exists` guard on missing items, and request batch context cache eviction all behave identically to normal updates.
 - **Plain writable attributes only**: throws `ValidationError` before sending if any named field is a primary key, index key, unique-constraint field, search-text source, server-generated (`VersionField`), immutable (`CreateDateField`), unknown, empty, or combined with `forceReindex: true`. Also refused on `create`, `createOp`, and `save`.
 
+#### Server-side set and map operators (`$add`, `$remove`, `$set`, `$unset`)
+
+Standard `StringSetField` updates diff a new set against a pre-read value and fall back to replacing the whole attribute with `SET` when starting from an empty/absent set. For concurrent writers (such as membership sets or per-key grant maps), pass explicit server-side operators on `updateOp()` or `update()` — they skip pre-reads and always emit atomic server-side DynamoDB expressions:
+
+- **`StringSetField`**:
+  - `{ field: { $add: ["a", "b"] } }` → `ADD #field :field` (creates the set if absent; adding an existing element is a no-op; duplicates in the input are deduplicated).
+  - `{ field: { $remove: ["a"] } }` → `DELETE #field :field` (removing a missing element is a no-op; removing the last element removes the attribute from DynamoDB).
+- **`MapField`**:
+  - `{ field: { $set: { [key]: value } } }` → `SET #field.#__m1 = :__m1, ...` (keys go through `ExpressionAttributeNames`, so any non-empty string key is safe).
+  - `{ field: { $unset: [key] } }` → `REMOVE #field.#__m1, ...` (removing a missing key is a no-op; removing the last key leaves an empty map `{}`).
+  - Disjoint `$set` and `$unset` may be combined on the same `MapField` in one update.
+
+```javascript
+// Bounded set membership update (note $or for absent empty sets):
+await transact([
+  CollectionMembership.createOp({ collectionId, documentId }),
+  Document.updateOp(
+    documentId,
+    { collectionIds: { $add: [collectionId] } },
+    {
+      quiet: true,
+      condition: {
+        $or: [
+          { collectionIds: { $exists: false } },
+          { collectionIds: { $size: { $lt: 100 } } },
+        ],
+      },
+    },
+  ),
+]);
+
+// Concurrent per-key map grant update:
+await transact([
+  CollectionGroupPermission.createOp(grantRow),
+  DocumentCollection.updateOp(
+    collectionId,
+    { groupGrants: { $set: { [groupComposite]: level } } },
+    { quiet: true },
+  ),
+]);
+```
+
+**Absent parent map fallback:** DynamoDB forbids initializing a parent map and setting a nested key in the same `UpdateExpression` (overlapping paths). New `MapField` items default to `{}` on creation so `$set` / `$unset` succeed in a single round trip. On legacy rows where the map attribute is absent, DynamoBao catches DynamoDB's invalid-path `ValidationException` / `TransactionCanceledException`, runs an idempotent guarded `SET #m = if_not_exists(#m, :emptyMap)` (`ConditionExpression: attribute_exists(#__existsPk)`), and retries the original update or transaction. Because `if_not_exists` preserves any keys written concurrently, concurrent `$set`s on an absent map both land without losing updates. (Note: if a transaction later cancels after initializing an absent map, the empty `{}` map remains on the row, which `MapField` hydrates identically to absent; avoid combining `$set` with a bare `{ mapField: { $exists: false } }` condition.)
+
+**Validation refusals (thrown before sending):**
+- Using an operator on the wrong field type (`$add`/`$remove` on non-`StringSetField`; `$set`/`$unset` on non-`MapField`) or on `create()`/`createOp()`.
+- Empty `$add`/`$remove`/`$unset` lists or empty `$set` objects; non-string or empty-string set elements; empty-string map keys or `undefined` `$set` values.
+- Combining `$add` and `$remove` on the same `StringSetField`, overlapping keys in `$set` and `$unset`, or mixing operator keys with plain keys on the same field.
+- Using operators on a primary key, index key, unique-constraint, or searchable field.
+
 ### `Model.deleteOp(primaryId, options?)`
 
 Deletes an existing item (and any unique-constraint items it owns). Accepts the same `options` as `Model.delete()` (`condition`).

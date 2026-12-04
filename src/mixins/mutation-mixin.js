@@ -19,6 +19,12 @@ const {
 const { computeSearchTextUpdate } = require("../utils/search-text");
 const { SEARCH_TEXT_FIELD, GID_SEPARATOR } = require("../constants");
 const { TRANSACT_OP } = require("../transact");
+const {
+  isParsedUpdateOperator,
+  parseUpdateOperator,
+  isInvalidUpdatePathError,
+  initAbsentMapFields,
+} = require("../update-operators");
 
 function withReturnValuesOnFailure(transactItem) {
   const [action] = Object.keys(transactItem);
@@ -743,8 +749,11 @@ const MutationMethods = {
         return {
           type: "update",
           model,
+          table: model.table,
           tenantId,
           primaryId: prepared.primaryId,
+          writeKey: prepared.dyKey,
+          mapSetFields: prepared.mapSetFields,
           transactItems,
           itemMeta,
           localResult,
@@ -1104,10 +1113,17 @@ const MutationMethods = {
       }
 
       if (jsUpdates[key] !== undefined) {
-        field.validate(jsUpdates[key]);
-        const dyValue = field.toDy(jsUpdates[key]);
-        dyUpdatesToSave[key] = dyValue;
-        indexComputationData[key] = dyValue;
+        const parsedOp = parseUpdateOperator(this, key, field, jsUpdates[key], {
+          isNew,
+        });
+        if (parsedOp) {
+          dyUpdatesToSave[key] = parsedOp;
+        } else {
+          field.validate(jsUpdates[key]);
+          const dyValue = field.toDy(jsUpdates[key]);
+          dyUpdatesToSave[key] = dyValue;
+          indexComputationData[key] = dyValue;
+        }
       } else if (!quiet) {
         if (typeof field.updateBeforeSave === "function") {
           const newValue = field.updateBeforeSave(jsUpdates[key]);
@@ -1244,6 +1260,7 @@ const MutationMethods = {
     }
 
     Object.entries(jsUpdates).forEach(([fieldName, value]) => {
+      if (isParsedUpdateOperator(dyUpdatesToSave[fieldName])) return;
       const field = this._getField(fieldName);
       if (field) {
         field.validate(value, fieldName);
@@ -1350,7 +1367,7 @@ const MutationMethods = {
     }
 
     // Build the update expression first
-    const { updateExpression, names, values, hasAtomicOps } =
+    const { updateExpression, names, values, hasAtomicOps, mapSetFields } =
       this._buildUpdateExpression(dyUpdatesToSave, currentItem);
 
     // Key to write to. Normally the canonical key. But for an EXISTING
@@ -1490,6 +1507,7 @@ const MutationMethods = {
       uniqueItemMeta,
       updateParams,
       hasAtomicOps,
+      mapSetFields,
       existsGuard,
     };
   },
@@ -1518,9 +1536,35 @@ const MutationMethods = {
       uniqueTransactItems,
       updateParams,
       hasAtomicOps,
+      mapSetFields,
       existsGuard,
     } = prepared;
     primaryId = prepared.primaryId;
+
+    const sendWithMapInitFallback = async (sendFn) => {
+      let mapInitAttempts = 0;
+      while (true) {
+        try {
+          return await sendFn();
+        } catch (err) {
+          if (
+            mapSetFields.length > 0 &&
+            mapInitAttempts < 2 &&
+            isInvalidUpdatePathError(err)
+          ) {
+            mapInitAttempts++;
+            await initAbsentMapFields(
+              this.documentClient,
+              this.table,
+              dyKey,
+              mapSetFields,
+            );
+            continue;
+          }
+          throw err;
+        }
+      }
+    };
 
     try {
       let response;
@@ -1565,13 +1609,15 @@ const MutationMethods = {
         // The token makes a retry after a lost response a no-op instead of
         // applying the transaction twice.
         const clientRequestToken = ulid();
-        response = await retryOperation(() =>
-          this.documentClient.send(
-            new TransactWriteCommand({
-              TransactItems: transactItems,
-              ClientRequestToken: clientRequestToken,
-              ReturnConsumedCapacity: "TOTAL",
-            }),
+        response = await sendWithMapInitFallback(() =>
+          retryOperation(() =>
+            this.documentClient.send(
+              new TransactWriteCommand({
+                TransactItems: transactItems,
+                ClientRequestToken: clientRequestToken,
+                ReturnConsumedCapacity: "TOTAL",
+              }),
+            ),
           ),
         );
 
@@ -1640,9 +1686,9 @@ const MutationMethods = {
               ReturnConsumedCapacity: "TOTAL",
             }),
           );
-        response = hasAtomicOps
-          ? await sendUpdate()
-          : await retryOperation(sendUpdate);
+        response = await sendWithMapInitFallback(() =>
+          hasAtomicOps ? sendUpdate() : retryOperation(sendUpdate),
+        );
 
         const savedItem = this._createFromDyItem(response.Attributes);
         logger.debug("savedItem", savedItem);
@@ -1745,7 +1791,10 @@ const MutationMethods = {
       ) {
         return true;
       }
-      if (this.fields[fieldName] instanceof StringSetFieldClass) {
+      if (
+        this.fields[fieldName] instanceof StringSetFieldClass &&
+        !isParsedUpdateOperator(dyUpdatesToSave[fieldName])
+      ) {
         return true;
       }
     }
@@ -1766,6 +1815,9 @@ const MutationMethods = {
     const names = {};
     const values = {};
     const expressions = [];
+    const mapSetFields = [];
+    let hasOperatorUpdates = false;
+    let mapPlaceholderIdx = 0;
 
     logger.debug("dyUpdatesToSave", dyUpdatesToSave);
 
@@ -1773,6 +1825,49 @@ const MutationMethods = {
     for (const [fieldName, value] of Object.entries(dyUpdatesToSave)) {
       // Skip undefined values
       if (value === undefined) continue;
+
+      if (isParsedUpdateOperator(value)) {
+        hasOperatorUpdates = true;
+        const fieldPlaceholder = `#${fieldName}`;
+        names[fieldPlaceholder] = fieldName;
+
+        if (value.kind === "set") {
+          const valPlaceholder = `:${fieldName}`;
+          expressions.push({
+            type: value.op === "$add" ? "ADD" : "DELETE",
+            expression: `${fieldPlaceholder} ${valPlaceholder}`,
+            attrNameKey: fieldPlaceholder,
+            attrValueKey: valPlaceholder,
+            fieldName,
+            fieldValue: value.values,
+          });
+        } else if (value.kind === "map") {
+          mapSetFields.push(fieldName);
+          if (value.set) {
+            for (const [mapKey, mapVal] of Object.entries(value.set)) {
+              const keyPlaceholder = `#__m${++mapPlaceholderIdx}`;
+              const valPlaceholder = `:__m${mapPlaceholderIdx}`;
+              names[keyPlaceholder] = mapKey;
+              values[valPlaceholder] = mapVal;
+              expressions.push({
+                type: "SET",
+                expression: `${fieldPlaceholder}.${keyPlaceholder} = ${valPlaceholder}`,
+              });
+            }
+          }
+          if (value.unset) {
+            for (const mapKey of value.unset) {
+              const keyPlaceholder = `#__m${++mapPlaceholderIdx}`;
+              names[keyPlaceholder] = mapKey;
+              expressions.push({
+                type: "REMOVE",
+                expression: `${fieldPlaceholder}.${keyPlaceholder}`,
+              });
+            }
+          }
+        }
+        continue;
+      }
 
       const field = this._getField(fieldName);
 
@@ -1850,9 +1945,14 @@ const MutationMethods = {
       updateExpression: parts.join(" "),
       names,
       values,
-      // ADD/DELETE are applied by DynamoDB against the stored value, so the
-      // written row can't be predicted locally; SET/REMOVE can.
-      hasAtomicOps: addExpressions.length > 0 || deleteExpressions.length > 0,
+      // ADD/DELETE and server-side map operators are applied by DynamoDB
+      // against the stored value, so the full written row can't be predicted
+      // locally; plain SET/REMOVE can.
+      hasAtomicOps:
+        hasOperatorUpdates ||
+        addExpressions.length > 0 ||
+        deleteExpressions.length > 0,
+      mapSetFields,
     };
   },
 

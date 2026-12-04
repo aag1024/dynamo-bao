@@ -6,6 +6,10 @@ const { retryOperation } = require("./utils/retry-helper");
 const { TenantContext } = require("./tenant-context");
 const { _accumulateCapacityToContext } = require("./mixins/batch-loading-mixin");
 const {
+  isInvalidUpdatePathError,
+  initAbsentMapFields,
+} = require("./update-operators");
+const {
   ValidationError,
   ConfigurationError,
   TransactionCanceledError,
@@ -252,6 +256,7 @@ async function transact(ops, options = {}) {
   };
 
   let response;
+  let mapInitAttempts = 0;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       response = await retryOperation(() =>
@@ -259,6 +264,54 @@ async function transact(ops, options = {}) {
       );
       break;
     } catch (error) {
+      if (mapInitAttempts < 2 && isInvalidUpdatePathError(error)) {
+        let opsToInit = [];
+        let blockedByOtherFailure = false;
+
+        if (
+          error.name === "TransactionCanceledException" &&
+          Array.isArray(error.CancellationReasons)
+        ) {
+          const failures = mapCancellationReasons(
+            error.CancellationReasons,
+            itemMapping,
+          );
+          blockedByOtherFailure = failures.some(
+            (f) => f.code !== "ValidationError" && f.code !== "TransactionConflict",
+          );
+          if (!blockedByOtherFailure) {
+            const seenOpIndexes = new Set();
+            for (const f of failures) {
+              if (f.code === "ValidationError" && !seenOpIndexes.has(f.opIndex)) {
+                const prepared = preparedOps[f.opIndex];
+                if (prepared?.mapSetFields?.length > 0) {
+                  seenOpIndexes.add(f.opIndex);
+                  opsToInit.push(prepared);
+                }
+              }
+            }
+          }
+        } else {
+          opsToInit = preparedOps.filter((p) => p?.mapSetFields?.length > 0);
+        }
+
+        if (!blockedByOtherFailure && opsToInit.length > 0) {
+          mapInitAttempts++;
+          await Promise.all(
+            opsToInit.map((op) =>
+              initAbsentMapFields(
+                documentClient,
+                op.table,
+                op.writeKey,
+                op.mapSetFields,
+              ),
+            ),
+          );
+          attempt--;
+          continue;
+        }
+      }
+
       if (error.name !== "TransactionCanceledException") {
         throw error;
       }

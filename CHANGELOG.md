@@ -9,6 +9,48 @@ Each version heading links to the tag that was published to npm. Entries before
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-03
+
+Semver minor (0.13.0). Adds built-in `MapField` and explicit server-side
+update operators (`$add` / `$remove` on `StringSetField`, `$set` / `$unset` on
+`MapField`); nothing existing changes behavior.
+
+**Key format: no key code changed.** Primary keys, GSI keys, unique
+constraint keys, iteration keys, `_searchText`, and tenant prefixes are built
+identically to 0.12.0.
+
+### Added
+
+- **`MapField`** (`BaoFields.MapField` / `MapFieldClass`): stores plain JS
+  objects as DynamoDB Maps (`M`), defaulting to `{}` on creation and returning
+  shallow copies on read. Supported by YAML codegen and `dynamo-bao/remote`;
+  rejected as primary or GSI keys in model validation.
+- **Server-side set update operators** on `StringSetField` (`update()` and
+  `updateOp()`):
+  - `{ field: { $add: [...] } }` → `ADD #field :field` (deduplicated; creates
+    the set if absent; no pre-read).
+  - `{ field: { $remove: [...] } }` → `DELETE #field :field` (no-op if absent
+    or missing; removes the attribute when the last element is deleted; no
+    pre-read).
+- **Server-side per-key map update operators** on `MapField` (`update()` and
+  `updateOp()`):
+  - `{ field: { $set: { key: value } } }` → `SET #field.#__mN = :__mN`
+  - `{ field: { $unset: [key] } }` → `REMOVE #field.#__mN` (leaves `{}` when
+    the last key is removed; disjoint `$set` and `$unset` may be combined).
+  - **Absent parent map fallback**: on legacy rows where the map attribute is
+    absent, catches DynamoDB's invalid-document-path error, runs an idempotent
+    guarded `SET #m = if_not_exists(#m, :emptyMap)` (`attribute_exists(_pk)`),
+    and retries the original `UpdateCommand` or `TransactWriteCommand`.
+- **Pre-send validation**: refuses operators on wrong field types, on
+  `create()`/`createOp()`, empty lists/objects, invalid elements/keys,
+  combining `$add` + `$remove` on the same set field, overlapping `$set` +
+  `$unset` keys, mixing operator keys with plain keys, and operators on
+  primary key, indexed, unique, or searchable fields.
+- **Prototype-safe map serialization**: preserves own `__proto__` and
+  `hasOwnProperty` map keys across `MapField.toDy`, `$set`, `marshall`, and
+  `unmarshall`.
+- Updated `tutorials/12-transactions.md`, `README.md`, and generated JSDoc.
+
 ## [0.12.0] - 2026-12-03
 
 Semver minor (0.12.0). Adds the `quiet: true` option on `Model.updateOp()` and
@@ -730,7 +772,8 @@ Initial release: single-table models with fields, GSIs, unique constraints,
 related fields, counters, TTL, filters, pagination, batch loading, hooks,
 YAML codegen and a table creation tool.
 
-[Unreleased]: https://github.com/aag1024/dynamo-bao/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/aag1024/dynamo-bao/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/aag1024/dynamo-bao/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/aag1024/dynamo-bao/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/aag1024/dynamo-bao/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/aag1024/dynamo-bao/compare/v0.9.0...v0.10.0

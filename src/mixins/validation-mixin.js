@@ -1,5 +1,9 @@
 const { defaultLogger: logger } = require("../utils/logger");
-const { TtlFieldClass, StringSetFieldClass } = require("../fields");
+const {
+  TtlFieldClass,
+  StringSetFieldClass,
+  MapFieldClass,
+} = require("../fields");
 const { PrimaryKeyConfig } = require("../model-config");
 const { ConfigurationError } = require("../exceptions");
 const {
@@ -96,8 +100,14 @@ const ValidationMethods = {
       }
     });
 
-    // Ensure primary key fields are required
+    // Ensure primary key fields are required and indexable
     const pkField = this._getField(this.primaryKey.pk);
+    if (pkField instanceof StringSetFieldClass || pkField instanceof MapFieldClass) {
+      throw new ConfigurationError(
+        `${pkField.constructor.name} '${this.primaryKey.pk}' cannot be used as primary partition key in ${this.name}`,
+        this.name,
+      );
+    }
     if (!pkField.required) {
       logger.warn(
         `Warning: Primary key field '${this.primaryKey.pk}' in ${this.name} was not explicitly marked as required. Marking as required automatically.`,
@@ -106,6 +116,12 @@ const ValidationMethods = {
     }
 
     const skField = this._getField(this.primaryKey.sk);
+    if (skField instanceof StringSetFieldClass || skField instanceof MapFieldClass) {
+      throw new ConfigurationError(
+        `${skField.constructor.name} '${this.primaryKey.sk}' cannot be used as primary sort key in ${this.name}`,
+        this.name,
+      );
+    }
     if (!skField.required && this.primaryKey.sk !== "modelPrefix") {
       logger.warn(
         `Warning: Sort key field '${this.primaryKey.sk}' in ${this.name} was not explicitly marked as required. Marking as required automatically.`,
@@ -173,16 +189,22 @@ const ValidationMethods = {
       const idxPkField = this._getField(index.pk);
       const idxSkField = this._getField(index.sk);
 
-      // StringSetField cannot be indexed
-      if (idxPkField instanceof StringSetFieldClass) {
+      // StringSetField and MapField cannot be indexed
+      if (
+        idxPkField instanceof StringSetFieldClass ||
+        idxPkField instanceof MapFieldClass
+      ) {
         throw new ConfigurationError(
-          `StringSetField '${index.pk}' cannot be used as partition key in index '${indexName}' in ${this.name}`,
+          `${idxPkField.constructor.name} '${index.pk}' cannot be used as partition key in index '${indexName}' in ${this.name}`,
           this.name,
         );
       }
-      if (idxSkField instanceof StringSetFieldClass) {
+      if (
+        idxSkField instanceof StringSetFieldClass ||
+        idxSkField instanceof MapFieldClass
+      ) {
         throw new ConfigurationError(
-          `StringSetField '${index.sk}' cannot be used as sort key in index '${indexName}' in ${this.name}`,
+          `${idxSkField.constructor.name} '${index.sk}' cannot be used as sort key in index '${indexName}' in ${this.name}`,
           this.name,
         );
       }

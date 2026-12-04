@@ -1139,6 +1139,88 @@ class StringSetField extends BaoBaseField {
   }
 }
 
+/**
+ * @class MapField
+ * @memberof BaoFields
+ * @description
+ * A field that stores a plain JavaScript object backed by a DynamoDB Map (`M`).
+ * Cannot be indexed as a primary key or GSI key. Supports server-side per-key
+ * updates via `{ $set: { key: value } }` and `{ $unset: [key] }` on `update()`
+ * and `updateOp()`.
+ */
+class MapField extends BaoBaseField {
+  getInitialValue() {
+    if (this.defaultValue !== undefined) {
+      return typeof this.defaultValue === "function"
+        ? this.defaultValue()
+        : { ...this.defaultValue };
+    }
+    return {};
+  }
+
+  validate(value) {
+    super.validate(value);
+
+    if (value === null || value === undefined) {
+      return true;
+    }
+
+    if (
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      value instanceof Date ||
+      value instanceof Set ||
+      value instanceof Map ||
+      Buffer.isBuffer(value) ||
+      value instanceof Uint8Array
+    ) {
+      throw new ValidationError(
+        "MapField value must be a plain object",
+        null,
+        value,
+      );
+    }
+
+    return true;
+  }
+
+  toDy(value) {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        Object.defineProperty(out, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+    return out;
+  }
+
+  fromDy(value) {
+    if (value === undefined || value === null) {
+      return {};
+    }
+    if (typeof value === "object" && !Array.isArray(value)) {
+      return { ...value };
+    }
+    return {};
+  }
+
+  toGsi(value) {
+    throw new ValidationError(
+      "MapField does not support GSI conversion (maps cannot be indexed)",
+      null,
+      value,
+    );
+  }
+}
+
 // Factory functions for creating field instances
 const createStringField = (options) => new StringField(options);
 const createDateTimeField = (options) => new DateTimeField(options);
@@ -1155,6 +1237,7 @@ const createVersionField = (options) => new VersionField(options);
 const createBooleanField = (options) => new BooleanField(options);
 const createTtlField = (options) => new TtlField(options);
 const createStringSetField = (options) => new StringSetField(options);
+const createMapField = (options) => new MapField(options);
 
 // Export both the factory functions and the classes
 module.exports = {
@@ -1173,6 +1256,7 @@ module.exports = {
   BooleanField: createBooleanField,
   TtlField: createTtlField,
   StringSetField: createStringSetField,
+  MapField: createMapField,
 
   // Classes (for instanceof checks)
   StringFieldClass: StringField,
@@ -1189,4 +1273,5 @@ module.exports = {
   BooleanFieldClass: BooleanField,
   TtlFieldClass: TtlField,
   StringSetFieldClass: StringSetField,
+  MapFieldClass: MapField,
 };

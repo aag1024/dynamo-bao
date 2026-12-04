@@ -29,7 +29,8 @@ Release notes are in [CHANGELOG.md](https://github.com/aag1024/dynamo-bao/blob/m
 - Easily iterate over all items in a model for batch processing or migrations
 - Declarative substring search across iterable models with parallel cross-bucket fan-out (`searchAll`/`searchBucket`)
 - ESM (ECMAScript Modules) support for modern JavaScript projects
-- StringSetField for storing sets of strings with efficient diffing on save
+- StringSetField for storing sets of strings with efficient diffing on save or race-free server-side `$add`/`$remove` operators
+- MapField for storing key-value maps with concurrent per-key `$set`/`$unset` update operators
 
 ## Requirements
 
@@ -248,6 +249,7 @@ try {
 - Maps `TransactionCanceledException` reasons back to logical op indexes (including `ReturnValuesOnConditionCheckFailure` items) and retries `TransactionConflict` with jittered backoff.
 - Runs `afterSave`/`afterDelete` hooks once per op in order only after commit, invalidates the request batch context cache, and refuses mixed tenants, duplicate keys, or more than 100 items.
 - Pass `quiet: true` on `updateOp` or `update` to write only named plain attributes without touching `modifiedAt`/`version` or firing `beforeSave`/`afterSave` hooks.
+- Use server-side update operators (`{ $add }`/`{ $remove }` on `StringSetField`, `{ $set }`/`{ $unset }` on `MapField`) to update sets and individual map keys without pre-reads or read-modify-write races.
 
 See [tutorial 12](tutorials/12-transactions.md) for full details, options, error shapes, and limits.
 
